@@ -19,6 +19,8 @@ pub mod counts;
 pub mod message;
 pub mod menu;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+pub mod nitro;
+#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod ready;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod settings;
@@ -137,6 +139,36 @@ pub const LOCATORS: &[Locator] = &[
       name:     "sticker gates",
       families: DESKTOP,
       run:      |ix| sticker::locked_gates(ix).map(|patches| format!("{patches:x?}")),
+   },
+   #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+   Locator {
+      name:     "stream quality",
+      families: DESKTOP,
+      run:      |ix| nitro::stream_quality(ix).and_then(|func| hookable(ix, func)),
+   },
+   #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+   Locator {
+      name:     "premium feature",
+      families: DESKTOP,
+      run:      |ix| {
+         nitro::premium_feature(ix).map(|found| {
+            let icons = found.app_icons.map_or_else(
+               || "app_icons=off (tier lists changed)".to_owned(),
+               |id| format!("app_icons={id:#x}"),
+            );
+            format!("{:#x} stream_high={:#x} {icons}", found.func, found.stream_high)
+         })
+      },
+   },
+   #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+   Locator {
+      name:     "theme perk",
+      families: DESKTOP,
+      run:      |ix| {
+         nitro::theme_perk(ix).and_then(|perk| {
+            hookable(ix, perk.accessor).map(|at| format!("{at} field +{:#x}", perk.field))
+         })
+      },
    },
    Locator {
       name:     "menu submenu",

@@ -15,11 +15,10 @@ use std::sync::{
    },
 };
 
-use phoenix_hook::{
-   image::Image,
-   x86::Abi,
-};
-use phoenix_sigs::desktop;
+use phoenix_hook::image::Image;
+use phoenix_sigs::locate::nitro;
+
+use crate::located::LazyIndex;
 
 /// `meetsApplicationStreamRequirements(&User, has_guild, guild_tier, preset,
 /// resolution, fps) -> bool`.
@@ -66,34 +65,34 @@ fn force_plugin(bits: u32, on: bool) {
 }
 
 /// Hooks the checks from [`crate::prepare`], before Discord's threads run.
-pub fn install(image: &Image<'static>) {
-   install_quality(image);
-   install_feature(image);
-   install_theme_perk(image);
+/// The locators run on every desktop, but the hooks were only measured on
+/// Windows.
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   if !cfg!(windows) {
+      log::info!("stream: only measured on Windows, Nitro stream tiers and themes stay locked");
+      return;
+   }
+   install_quality(image, ix);
+   install_feature(image, ix);
+   install_theme_perk(image, ix);
 }
 
 /// Appearance, Theme reads one byte of the premium perks, built from the
 /// account's tier, to choose between its Nitro page and the locked one.
-fn install_theme_perk(image: &Image<'static>) {
-   let perk = match desktop::theme_perk(image) {
+fn install_theme_perk(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let perk = match crate::located::get("nitro::theme_perk", || nitro::theme_perk(ix)) {
       Ok(perk) => perk,
       Err(err) => {
          log::warn!("theme perk: {err}, Nitro color themes stay locked");
          return;
       },
    };
-   let Some(_) = desktop::Prologues::of(Abi::of(image)).perks else {
-      return;
-   };
    let _ = THEME_FIELD.set(perk.field);
    // SAFETY: runs before Discord's threads, and the detour matches the
    // accessor's ABI. The accessor calls on into the store, so its callers
    // keep nothing in volatile registers across it.
    let trampoline = match unsafe {
-      image.hook_entry(
-         perk.accessor,
-         perks as *const () as usize,
-      )
+      image.hook_entry(perk.accessor, perks as *const () as usize)
    } {
       Ok(trampoline) => trampoline,
       Err(err) => {
@@ -130,17 +129,13 @@ extern "C" fn perks(out: *mut u8, store: *const u8) -> *mut u8 {
 /// The HD preset, its "Unlock HD streaming" upsell and the picker's Nitro
 /// banner ask the account's tier for `STREAM_HIGH_QUALITY` instead of the
 /// quality table.
-fn install_feature(image: &Image<'static>) {
-   let found = match desktop::premium_feature(image) {
+fn install_feature(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match crate::located::get("nitro::premium_feature", || nitro::premium_feature(ix)) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("stream feature: {err}, the HD preset stays locked");
          return;
       },
-   };
-   let Some(_) = desktop::Prologues::of(Abi::of(image)).premium_feature else {
-      log::info!("stream feature: no prologue for this ABI, the HD preset stays locked");
-      return;
    };
    let _ = STREAM_HIGH.set(found.stream_high);
    match found.app_icons {
@@ -204,10 +199,7 @@ fn hook_feature(image: &Image<'static>, func: usize) -> bool {
    // SAFETY: runs before Discord's threads, and the detour keeps the leaf's
    // registers and arguments.
    let trampoline = match unsafe {
-      image.hook_entry(
-         func,
-         phoenix_can_use as *const () as usize,
-      )
+      image.hook_entry(func, phoenix_can_use as *const () as usize)
    } {
       Ok(trampoline) => trampoline,
       Err(err) => {
@@ -219,31 +211,24 @@ fn hook_feature(image: &Image<'static>, func: usize) -> bool {
    true
 }
 
-// Only Win64 has a prologue, so this is never reached elsewhere.
+// The detour is Win64 assembly, so other desktops leave the HD preset locked.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 fn hook_feature(_image: &Image<'static>, _func: usize) -> bool {
    false
 }
 
-fn install_quality(image: &Image<'static>) {
-   let func = match desktop::stream_quality(image) {
+fn install_quality(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let func = match crate::located::get("nitro::stream_quality", || nitro::stream_quality(ix)) {
       Ok(func) => func,
       Err(err) => {
          log::warn!("stream quality: {err}, Nitro stream tiers stay locked");
          return;
       },
    };
-   let Some(_) = desktop::Prologues::of(Abi::of(image)).stream_quality else {
-      log::info!("stream quality: no prologue for this ABI, tiers stay locked");
-      return;
-   };
    // SAFETY: runs before Discord's threads, and the detour matches the check's
    // ABI.
    let trampoline = match unsafe {
-      image.hook_entry(
-         func,
-         can_stream as *const () as usize,
-      )
+      image.hook_entry(func, can_stream as *const () as usize)
    } {
       Ok(trampoline) => trampoline,
       Err(err) => {

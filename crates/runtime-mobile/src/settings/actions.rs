@@ -109,7 +109,10 @@ fn press(pressed: Press) {
          if let (Some(plugin), Some(source)) = (plugin(index), draft) {
             match phoenix_runtime::save_source(&plugin.name, source) {
                Ok(()) => log::info!("saved {} and restarted it", plugin.name),
-               Err(err) => log::error!("saving {} failed: {err}", plugin.name),
+               Err(err) => {
+                  log::error!("saving {} failed: {err}", plugin.name);
+                  let _ = crate::picker::toast(&err.to_string());
+               },
             }
          }
       },
@@ -178,7 +181,16 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
-      Press::OpenMain | Press::OpenConsole | Press::OpenPlugin(_) | Press::Back => {},
+      Press::StartDiscordUpdate => {
+         #[cfg(target_os = "android")]
+         crate::discord_update::start();
+      },
+      Press::OpenMain
+      | Press::OpenConsole
+      | Press::OpenPlugin(_)
+      | Press::OpenDiscordUpdate
+      | Press::Measure
+      | Press::Back => {},
    }
 }
 

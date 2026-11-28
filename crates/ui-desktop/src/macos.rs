@@ -19,10 +19,13 @@ use std::{
    ptr,
    sync::{
       Once,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
       mpsc,
    },
    thread,
-   time::Duration,
 };
 
 use crate::{
@@ -50,9 +53,112 @@ fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
    Ok(())
 }
 
+/// Runs an `AppleScript` that reads its text from `argv`, never from the
+/// script itself, so a quote in `title` or `body` can't change what runs.
+/// Returns what it printed, `None` when it failed or was cancelled.
+fn osascript(line: &str, title: &str, body: &str) -> Option<String> {
+   let output = Command::new("/usr/bin/osascript")
+      .args([
+         "-e",
+         "on run argv",
+         "-e",
+         line,
+         "-e",
+         "end run",
+         "--",
+         title,
+         body,
+      ])
+      .stdin(Stdio::null())
+      .stderr(Stdio::null())
+      .output()
+      .ok()?;
+   output
+      .status
+      .success()
+      .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+const AGENT_LABEL: &str = "tools.sunbird.launcher";
+
+fn launch_agent() -> Option<PathBuf> {
+   std::env::var_os("HOME")
+      .map(|home| PathBuf::from(home).join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist")))
+}
+
+/// `&`, `<` and `>` escaped for a plist string.
+fn xml_text(text: &str) -> String {
+   text
+      .replace('&', "&amp;")
+      .replace('<', "&lt;")
+      .replace('>', "&gt;")
+}
+
+const fn platform(message: String) -> Error {
+   Error::Platform { message }
+}
+
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn alert(title: &str, body: &str) {
+      let _ = osascript(
+         "display alert (item 1 of argv) message (item 2 of argv) as warning",
+         title,
+         body,
+      );
+   }
+
+   fn confirm(title: &str, body: &str) -> bool {
+      osascript(
+         "return button returned of (display alert (item 1 of argv) message (item 2 of argv) as \
+          warning buttons {\"No\", \"Yes\"} default button \"Yes\")",
+         title,
+         body,
+      )
+      .is_some_and(|button| button == "Yes")
+   }
+
+   /// `$SUNBIRD`, which `sunbird-macos.sh` sets in the copy's
+   /// `LSEnvironment`, else where it installs `Sunbird.app`.
+   fn launcher() -> Option<PathBuf> {
+      let home = std::env::var_os("HOME").map(PathBuf::from);
+      std::env::var_os("SUNBIRD")
+         .map(PathBuf::from)
+         .into_iter()
+         .chain([PathBuf::from("/Applications/Sunbird.app")])
+         .chain(home.map(|home| home.join("Applications/Sunbird.app")))
+         .find(|app| app.join("Contents/MacOS/sunbird").is_file())
+   }
+
+   fn set_autostart(enabled: bool) -> Result<(), Error> {
+      let agent = launch_agent().ok_or_else(|| platform("HOME is unset".to_owned()))?;
+      if !enabled {
+         return match std::fs::remove_file(&agent) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+               Err(platform(format!("{}: {err}", agent.display())))
+            },
+            _ => Ok(()),
+         };
+      }
+      let app =
+         Self::launcher().ok_or_else(|| platform("Sunbird.app is not installed".to_owned()))?;
+      let plist = format!(
+         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST \
+          1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist \
+          version=\"1.0\">\n<dict>\n   <key>Label</key><string>{AGENT_LABEL}</string>\n   \
+          <key>ProgramArguments</key>\n   <array>\n      <string>/usr/bin/open</string>\n      \
+          <string>-a</string>\n      <string>{}</string>\n   </array>\n   \
+          <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n",
+         xml_text(&app.to_string_lossy())
+      );
+      if let Some(dir) = agent.parent() {
+         std::fs::create_dir_all(dir)
+            .map_err(|err| platform(format!("{}: {err}", dir.display())))?;
+      }
+      std::fs::write(&agent, plist).map_err(|err| platform(format!("{}: {err}", agent.display())))
+   }
+
    fn copy(text: &str) -> Result<(), Error> {
       if copy_pasteboard(text) {
          return Ok(());
@@ -264,13 +370,6 @@ unsafe extern "C" {
       context: *mut c_void,
       work: extern "C" fn(*mut c_void),
    );
-   fn dispatch_time(when: u64, delta: i64) -> u64;
-   fn dispatch_after_f(
-      when: u64,
-      queue: *const c_void,
-      context: *mut c_void,
-      work: extern "C" fn(*mut c_void),
-   );
 }
 
 fn class(name: &CStr) -> Id {
@@ -286,10 +385,11 @@ fn sel(name: &CStr) -> Sel {
 /// `objc_msgSend` cast to one method's exact signature, which arm64 needs
 /// since it passes variadic arguments differently.
 macro_rules! msg_send {
-   ($name:ident ($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+   ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
       /// # Safety
       ///
       /// `object` is nil or responds to `selector` with this signature.
+      #[allow(clippy::too_many_arguments, reason = "one per argument of the method")]
       unsafe fn $name(object: Id, selector: Sel $(, $arg: $ty)*) -> $ret {
          // SAFETY: the caller matches the method's signature.
          unsafe {
@@ -320,15 +420,7 @@ msg_send!(send_symbol(name: Id, description: Id) -> Id);
 msg_send!(send_item(title: Id, action: Sel, key: Id) -> Id);
 msg_send!(send_tag() -> isize);
 
-mod panel;
-
-pub use panel::{
-   Action as PanelAction,
-   PanelButton,
-   PanelSection,
-   close_panel,
-   show_panel,
-};
+#[cfg(debug_assertions)] pub mod input;
 
 /// An autoreleased `NSString`, stripping interior NUL bytes so `AppKit` calls
 /// that reject `nil` never throw `NSInvalidArgumentException`.
@@ -365,30 +457,6 @@ fn on_main(work: impl FnOnce() + Send + 'static) {
    // back the box exactly once.
    unsafe {
       dispatch_async_f(&raw const _dispatch_main_q, Box::into_raw(work).cast(), run);
-   }
-}
-
-fn on_main_after(delay: Duration, work: impl FnOnce() + Send + 'static) {
-   const DISPATCH_TIME_NOW: u64 = 0;
-   type Work = Box<dyn FnOnce() + Send>;
-   extern "C" fn run(context: *mut c_void) {
-      // SAFETY: `context` is the `Box<Work>` `on_main_after` leaked, read back
-      // once.
-      let work = unsafe { Box::from_raw(context.cast::<Work>()) };
-      work();
-   }
-   let nanos = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
-   let work: Box<Work> = Box::new(Box::new(work));
-   // SAFETY: the main queue lives as long as the process, and `run` takes
-   // back the box once when the timer fires.
-   unsafe {
-      let when = dispatch_time(DISPATCH_TIME_NOW, nanos);
-      dispatch_after_f(
-         when,
-         &raw const _dispatch_main_q,
-         Box::into_raw(work).cast(),
-         run,
-      );
    }
 }
 
@@ -523,10 +591,14 @@ const SHORTCUTS: [Shortcut; 1] = [Shortcut {
    run:       crate::open_devtools,
 }];
 
+const SHIFT: usize = 1 << 17;
+const CONTROL: usize = 1 << 18;
+const OPTION: usize = 1 << 19;
+const COMMAND: usize = 1 << 20;
 /// `NSEventModifierFlagShift | NSEventModifierFlagCommand`, and the mask of
 /// Shift, Control, Option and Command (ignoring Caps Lock and Fn).
-const COMMAND_SHIFT: usize = (1 << 17) | (1 << 20);
-const MODIFIERS: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+const COMMAND_SHIFT: usize = SHIFT | COMMAND;
+const MODIFIERS: usize = SHIFT | CONTROL | OPTION | COMMAND;
 
 /// An Objective-C block, laid out as the runtime reads one.
 #[repr(C)]
@@ -563,12 +635,52 @@ extern "C" fn key_down(_block: *const Block, event: Id) -> Id {
       .iter()
       .find(|shortcut| shortcut.modifiers == pressed && code == shortcut.code)
    else {
-      return event;
+      // SAFETY: as above.
+      let repeat = unsafe { send_get_bool(event, sel(c"isARepeat")) };
+      return if take_plugin_key(code, pressed, repeat) {
+         ptr::null_mut()
+      } else {
+         event
+      };
    };
    log::info!("shortcuts: key {}", shortcut.label);
    // Opening spawns a browser, which must not block the main thread.
    spawn("sunbird-shortcut", shortcut.run);
    ptr::null_mut()
+}
+
+/// Whether a plugin's `phoenix.ui.addShortcut` takes the key `code` pressed
+/// with `pressed`. Command stands in for Control, and Control itself is left
+/// to Discord. Repeats of a taken key are kept from Discord without running
+/// the plugin again.
+fn take_plugin_key(code: u16, pressed: usize, repeat: bool) -> bool {
+   /// `kVK_ANSI_*` key codes to their letter or digit, `?` for other keys.
+   const ANSI: &[u8] = b"ASDFHGZXCV?BQWERYT123465?97?80?OU?IP?LJ?K????NM";
+   static TAKEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+   let combo = usize::from(code) | pressed;
+   if repeat {
+      return TAKEN.load(Ordering::Relaxed) == combo;
+   }
+   let Some(&key) = ANSI
+      .get(usize::from(code))
+      .filter(|key| key.is_ascii_alphanumeric())
+   else {
+      return false;
+   };
+   let shortcut = crate::Shortcut {
+      key,
+      ctrl: pressed & COMMAND != 0,
+      shift: pressed & SHIFT != 0,
+      alt: pressed & OPTION != 0,
+   };
+   let taken = pressed & CONTROL == 0
+      && (shortcut.ctrl || shortcut.alt)
+      && crate::take_shortcut(shortcut);
+   if taken {
+      TAKEN.store(combo, Ordering::Relaxed);
+   }
+   taken
 }
 
 fn start_shortcuts() {

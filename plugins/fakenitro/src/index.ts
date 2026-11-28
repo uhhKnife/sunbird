@@ -8,13 +8,6 @@ const settings = phoenix.settings.define({
     default: true,
     onChange: () => syncStreamUnlock(),
   },
-  enableEmojiBypass: {
-    type: "switch",
-    title: "Bypass emoji restrictions",
-    description: "Send external and animated emojis as links when you don't have Nitro",
-    default: true,
-    onChange: () => syncEmojiPick(),
-  },
   emojiSize: {
     type: "select",
     title: "Emoji size",
@@ -36,8 +29,13 @@ const settings = phoenix.settings.define({
   hyperLinkText: {
     type: "text",
     title: "Link text",
-    description: "{{NAME}} is replaced with the emoji or sticker name",
+    description: "{{NAME}} is replaced with the emoji's name",
     default: "{{NAME}}",
+  },
+  stickerSize: {
+    type: "select",
+    title: "Sticker size",
+    options: [{ value: "160" }, { value: "80" }, { value: "320" }, { value: "512" }],
   },
   renderFakeEmojis: {
     type: "switch",
@@ -65,21 +63,9 @@ const settings = phoenix.settings.define({
   },
   forceFake: {
     type: "switch",
-    title: "Always spoof emojis and stickers",
-    description: "Send external and animated emojis and stickers as links even when you have Nitro (useful when external emojis are blocked)",
+    title: "Always spoof emojis",
+    description: "Send external and animated emojis as links even when you have Nitro (useful when external emojis are blocked)",
     default: false,
-  },
-  sendStickers: {
-    type: "switch",
-    title: "Send stickers as links",
-    description: "Lets you pick stickers that need Nitro and sends them as links. Desktop only for now",
-    default: true,
-    onChange: () => applyStickers(),
-  },
-  stickerSize: {
-    type: "select",
-    title: "Sticker size",
-    options: [{ value: "160" }, { value: "128" }, { value: "96" }, { value: "64" }, { value: "320" }],
   },
   unlockThemes: {
     type: "switch",
@@ -107,8 +93,7 @@ interface CachedSticker {
   name: string;
   format_type: number;
   available: boolean;
-  /// The sticker's server, unset for Discord's own stickers.
-  guild?: string;
+  guild: string;
 }
 
 const emojis = new Map<string, Emoji>();
@@ -135,16 +120,10 @@ const addEmojis = (guild: string, list: Phoenix.Emoji[] | undefined) => {
   }
 };
 
-const addStickers = (list: Phoenix.Sticker[] | undefined, guild?: string) => {
+const addStickers = (guild: string, list: Phoenix.Sticker[] | undefined) => {
   for (const s of list ?? []) {
     if (!s.id || !s.name) continue;
-    stickers.set(s.id, {
-      id: s.id,
-      name: s.name,
-      format_type: s.format_type,
-      available: s.available !== false,
-      guild: s.guild_id ?? guild,
-    });
+    stickers.set(s.id, { id: s.id, name: s.name, format_type: s.format_type, available: s.available !== false, guild });
   }
 };
 
@@ -169,7 +148,7 @@ const load = async () => {
     guildCount = guilds.length;
     for (const { g, e, s } of guilds) {
       if (e) addEmojis(unpad(g), JSON.parse(e));
-      if (s) addStickers(JSON.parse(s), unpad(g));
+      if (s) addStickers(unpad(g), JSON.parse(s));
     }
   } catch {
     // Older Android SQLite builds lack json_extract, so parse the rows in JS.
@@ -182,7 +161,7 @@ const load = async () => {
       try {
         const parsed = JSON.parse(v) as { emojis?: Phoenix.Emoji[]; stickers?: Phoenix.Sticker[] };
         addEmojis(unpad(g), parsed.emojis);
-        addStickers(parsed.stickers, unpad(g));
+        addStickers(unpad(g), parsed.stickers);
       } catch {}
     }
   }
@@ -216,7 +195,7 @@ reload();
 if (gateway.guildCreate) {
   phoenix.on(gateway.guildCreate, (guild) => {
     addEmojis(guild.id, guild.emojis);
-    addStickers((guild as Phoenix.GatewayGuild & { stickers?: Phoenix.Sticker[] }).stickers, guild.id);
+    addStickers(guild.id, (guild as Phoenix.GatewayGuild & { stickers?: Phoenix.Sticker[] }).stickers);
     for (const channel of guild.channels ?? []) channelGuild.set(channel.id, guild.id);
   });
 }
@@ -232,7 +211,7 @@ if (gateway.guildEmojisUpdate) {
 if (gateway.guildStickersUpdate) {
   phoenix.on(gateway.guildStickersUpdate, (update) => {
     const payload = update as { guild_id?: string; stickers?: Phoenix.Sticker[] };
-    addStickers(payload.stickers, payload.guild_id);
+    if (payload.guild_id) addStickers(payload.guild_id, payload.stickers);
   });
 }
 
@@ -573,21 +552,42 @@ const guildOf = (ctx: Phoenix.UiContext) => (ctx.channelId ? channelGuild.get(ct
 // Phoenix answers a press on a locked emoji with a Nitro ad. Put `:name:` in
 // the message box instead, like an unlocked pick, and remember which emoji it
 // was, since several servers can have one by that name.
-let releaseEmojiPick: Phoenix.Remover | undefined;
-function syncEmojiPick() {
-  if (settings.enableEmojiBypass && !releaseEmojiPick) {
-    releaseEmojiPick = phoenix.messages.onEmojiPick((id, ctx) => {
-      const emoji = emojis.get(id);
-      if (!emoji || usable(emoji, guildOf(ctx))) return;
-      picked.set(emoji.name, emoji);
-      return `:${emoji.name}: `;
-    });
-  } else if (!settings.enableEmojiBypass && releaseEmojiPick) {
-    releaseEmojiPick();
-    releaseEmojiPick = undefined;
-  }
-}
-syncEmojiPick();
+phoenix.messages.onEmojiPick((id, ctx) => {
+  const emoji = emojis.get(id);
+  if (!emoji || usable(emoji, guildOf(ctx))) return;
+  picked.set(emoji.name, emoji);
+  return `:${emoji.name}: `;
+});
+
+// Lottie stickers have no image a link could show.
+const LOTTIE = 3;
+
+// A server's stickers work in that server without Nitro, and anywhere with it.
+const usableSticker = (sticker: CachedSticker, guild: string | undefined) =>
+  sticker.available && ((premiumType ?? 1) > 0 || sticker.guild === guild);
+
+// A link shows an animated PNG sticker's first frame only.
+const stickerLink = (sticker: CachedSticker) => {
+  const ext = sticker.format_type === 4 ? "gif" : "png";
+  const name = encodeURIComponent(sticker.name);
+  const url = `https://media.discordapp.net/stickers/${sticker.id}.${ext}?size=${settings.stickerSize}&name=${name}`;
+  if (!settings.useHyperLinks) return url;
+  return `[${settings.hyperLinkText.replaceAll("{{NAME}}", sticker.name)}](${url})`;
+};
+
+// Phoenix answers a press on a sticker it won't send with a Nitro ad.
+phoenix.messages.onStickerPick?.((id, ctx) => {
+  const sticker = stickers.get(id);
+  const channelId = ctx.channelId;
+  if (!sticker || !channelId || sticker.format_type === LOTTIE || usableSticker(sticker, guildOf(ctx))) return;
+  phoenix.discord
+    .post(`/channels/${channelId}/messages`, { content: stickerLink(sticker) })
+    .then((res) => {
+      if (!res.ok) phoenix.ui.toast(`Couldn't send ${sticker.name}: Discord answered ${res.status}`);
+    })
+    .catch((err) => phoenix.log.warn(`sending sticker ${id}: ${err}`));
+  return true;
+});
 
 // Go Live's resolutions and frame rates are a Desktop leaf the runtime unlocks.
 let releaseStream: Phoenix.Remover | undefined;
@@ -619,60 +619,10 @@ syncAppearanceUnlock();
 phoenix.messages.onSend((text, ctx) => {
   readTier();
   refresh();
-  if (!settings.enableEmojiBypass || !text.includes(":")) return;
+  if (!text.includes(":")) return;
   const result = rewrite(text, guildOf(ctx));
   return result === text ? undefined : result;
 });
-
-// --- Stickers ---
-
-// Sticker format types: 1 PNG, 2 APNG, 3 Lottie, 4 GIF. Lottie has no image to link.
-const APNG = 2;
-const LOTTIE = 3;
-const GIF = 4;
-
-// Discord's own stickers and a server's stickers inside it need no Nitro.
-const stickerUsable = (sticker: CachedSticker, guild: string | undefined) =>
-  (!settings.forceFake && (premiumType ?? TIER_2) >= TIER_2) || !sticker.guild || sticker.guild === guild;
-
-const stickerLink = (sticker: CachedSticker) => {
-  const ext = sticker.format_type === GIF ? "gif" : "png";
-  const animated = sticker.format_type === APNG || sticker.format_type === GIF ? "&animated=true" : "";
-  const url = `https://media.discordapp.net/stickers/${sticker.id}.${ext}?size=${settings.stickerSize}&name=${encodeURIComponent(sticker.name)}${animated}`;
-  if (!settings.useHyperLinks) return url;
-  return `[${settings.hyperLinkText.replaceAll("{{NAME}}", sticker.name)}](${url})`;
-};
-
-let releaseStickers: Phoenix.Remover | undefined;
-const applyStickers = () => {
-  if (settings.sendStickers && !releaseStickers) {
-    releaseStickers = phoenix.messages.unlockStickers?.();
-  } else if (!settings.sendStickers && releaseStickers) {
-    releaseStickers();
-    releaseStickers = undefined;
-  }
-};
-applyStickers();
-
-type OutgoingMessage = { content?: unknown; sticker_ids?: string[] };
-
-// The unlocked picker sends stickers as `sticker_ids`, which Discord refuses
-// without Nitro, so those go out as links in the text instead.
-const withStickerLinks = (body: OutgoingMessage, guild: string | undefined): OutgoingMessage | undefined => {
-  if (!settings.sendStickers || !body.sticker_ids?.length) return;
-  const kept: string[] = [];
-  const links: string[] = [];
-  for (const id of body.sticker_ids) {
-    const sticker = stickers.get(id);
-    if (!sticker || !sticker.available || sticker.format_type === LOTTIE || stickerUsable(sticker, guild)) kept.push(id);
-    else links.push(stickerLink(sticker));
-  }
-  if (!links.length) return;
-  const text = typeof body.content === "string" ? body.content.trim() : "";
-  const content = [text, ...links].filter(Boolean).join(" ");
-  const { sticker_ids: _, ...rest } = body;
-  return kept.length ? { ...rest, content, sticker_ids: kept } : { ...rest, content };
-};
 
 const sendChannelId = (path: string) => {
   const clean = path.split(/[?#]/, 1)[0];
@@ -681,20 +631,15 @@ const sendChannelId = (path: string) => {
 };
 
 // Sends and edits the composer hook missed, like a picked emoji the mirror
-// didn't see. Text onSend already rewrote comes through unchanged. Stickers
-// are rewritten first, in the same hook, so neither change hides the other.
+// didn't see. Text onSend already rewrote comes through unchanged.
 const rewriteRequest = (req: Phoenix.InterceptedRequest): Phoenix.RequestHookResult => {
-  if (!req.body.includes(":") && !req.body.includes("sticker_ids")) return;
-  const original = req.json<OutgoingMessage>();
-  if (!original) return;
+  if (!req.body.includes(":")) return;
+  const body = req.json<{ content?: unknown }>();
+  if (!body || typeof body.content !== "string" || !body.content.includes(":")) return;
   const channelId = sendChannelId(req.path);
-  const guild = channelId ? channelGuild.get(channelId) : undefined;
-  let body = withStickerLinks(original, guild) ?? original;
-  if (settings.enableEmojiBypass && typeof body.content === "string" && body.content.includes(":")) {
-    const content = rewrite(body.content, guild);
-    if (content !== body.content) body = { ...body, content };
-  }
-  return body === original ? undefined : { body };
+  const result = rewrite(body.content, channelId ? channelGuild.get(channelId) : undefined);
+  if (result === body.content) return;
+  return { body: { ...body, content: result } };
 };
 
 phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels/", pathSuffix: "/messages" }, rewriteRequest);

@@ -6,10 +6,7 @@ use phoenix_ui_mobile::{
    Op,
    Prop,
    Props,
-   motion::{
-      self,
-      Spring,
-   },
+   motion,
    prop,
    templates,
 };
@@ -82,10 +79,10 @@ impl Settings {
          };
          let mut commands = bound.rest(start);
          if reused {
-            commands.extend(bound.pin(start, Spring::SWITCH));
+            commands.extend(bound.pin(start, animate.spring));
          }
          if animate.flipped {
-            commands.extend(bound.spring(start, &tree.props, Spring::SWITCH));
+            commands.extend(bound.spring(start, &tree.props, animate.spring));
          }
          commands
       });
@@ -243,10 +240,15 @@ impl Settings {
             ops.extend(self.clear_ops(Field::Eval));
             ops
          },
-         Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile | Press::OpenSite) => Vec::new(),
+         Job::Submit(Field::Code(_))
+         | Job::Press(Press::PickFile | Press::OpenSite | Press::Measure) => Vec::new(),
          Job::Refresh
          | Job::Press(
-            Press::SaveCode(_) | Press::Reload(_) | Press::ApplyUpdate | Press::Listed(_),
+            Press::SaveCode(_)
+            | Press::Reload(_)
+            | Press::ApplyUpdate
+            | Press::Listed(_)
+            | Press::StartDiscordUpdate,
          )
          | Job::Picked(_)
          | Job::Submit(Field::Install | Field::Setting(..)) => self.rerender_all(None),
@@ -262,6 +264,7 @@ impl Settings {
             self.open_page(PageKind::Install)
          },
          Job::Press(Press::EditCode(index)) => self.open_page(PageKind::Code(index)),
+         Job::Press(Press::OpenDiscordUpdate) => self.open_page(PageKind::DiscordUpdate),
          Job::Press(
             press @ (Press::Toggle(_)
             | Press::Setting(..)
@@ -313,6 +316,13 @@ impl Settings {
                || ("Plugin".to_owned(), Vec::new()),
                |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
             )
+         },
+         PageKind::DiscordUpdate => {
+            #[cfg(target_os = "android")]
+            let sections = super::updater::sections();
+            #[cfg(not(target_os = "android"))]
+            let sections = Vec::new();
+            ("Discord update".to_owned(), sections)
          },
       }
    }
@@ -404,7 +414,7 @@ impl Settings {
                animate
                   .worklet
                   .bind(first)
-                  .spring(&old.props, &new.props, Spring::SWITCH);
+                  .spring(&old.props, &new.props, animate.spring);
             self.motion.extend(motion::words(&commands));
          }
       } else {

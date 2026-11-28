@@ -7,7 +7,10 @@
 //! ([`crate::Platform::update_loader`]).
 
 use std::{
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      BTreeSet,
+   },
    fs,
    path::Path,
    sync::{
@@ -21,7 +24,7 @@ use std::{
 use crate::{
    Notice,
    permissions::{
-      Declared,
+      Permission,
       Permissions,
    },
 };
@@ -36,23 +39,27 @@ static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
 
 #[derive(serde::Deserialize)]
 struct Site {
-   loader:      String,
+   loader:        String,
    #[serde(default)]
-   loader_crcs: BTreeMap<String, u32>,
-   plugins:     BTreeMap<String, u32>,
+   loader_crcs:   BTreeMap<String, u32>,
+   #[serde(default)]
+   launcher_crcs: BTreeMap<String, u32>,
+   plugins:       BTreeMap<String, u32>,
 }
 
 /// What the site has that this install lacks.
 #[derive(Clone)]
 pub struct Update {
    /// The site's version, when it is newer than [`VERSION`].
-   pub loader:      Option<String>,
+   pub loader:        Option<String>,
    /// Expected CRC-32 for each loader binary listed in `version.json`.
-   pub loader_crcs: BTreeMap<String, u32>,
+   pub loader_crcs:   BTreeMap<String, u32>,
+   /// Expected CRC-32 for each desktop launcher listed in `version.json`.
+   pub launcher_crcs: BTreeMap<String, u32>,
    /// Installed plugins whose code differs from the site's.
-   pub plugins:     Vec<String>,
+   pub plugins:       Vec<String>,
    /// Expected CRC-32 for each plugin in [`Self::plugins`].
-   pub plugin_crcs: BTreeMap<String, u32>,
+   pub plugin_crcs:   BTreeMap<String, u32>,
 }
 
 /// A plugin the site offers, as `plugins/index.json` lists it.
@@ -75,6 +82,9 @@ pub enum Catalog {
 
 static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::Unfetched);
 static FOUND: Mutex<Option<Update>> = Mutex::new(None);
+/// The launchers' CRC-32s from the last `version.json`, kept apart from
+/// [`FOUND`] since a launcher refresh alone is no update to tell anyone about.
+static LAUNCHERS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
 
 /// What the one update slot is doing. Only a [`Slot`] leaves `Idle`.
@@ -185,11 +195,9 @@ pub fn fetch_catalog() {
 }
 
 /// Installs a plugin the site lists. Site plugins can call API an older loader
-/// lacks, so platforms with an in-app loader updater wait until the loader is
-/// current.
+/// lacks, so they wait until the loader is current.
 pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::Error> {
-   let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
-   if updates_loader && let Some(version) = found().and_then(|update| update.loader) {
+   if let Some(version) = found().and_then(|update| update.loader) {
       return Err(crate::Error::LoaderOutdated { version });
    }
    crate::install(&format!("{ASSETS}plugins/{name}.js"))
@@ -209,11 +217,15 @@ fn query() -> Result<Option<Update>, String> {
    let site =
       serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
    let loader = (site.loader.as_str() > VERSION).then_some(site.loader);
-   // Plugins come along with a loader update, so one tap brings both.
+   let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
+   // Plugins come along with an in-app loader update, so one tap brings both. Elsewhere the
+   // site's plugins would run on this older loader, so they wait for the new one.
+   let plugins_wait = loader.is_some() && !updates_loader;
    let mut plugins = Vec::new();
    let mut plugin_crcs = BTreeMap::new();
    for plugin in crate::plugins() {
-      if let Some(&crc) = site.plugins.get(&plugin.name)
+      if !plugins_wait
+         && let Some(&crc) = site.plugins.get(&plugin.name)
          && crate::source(&plugin.name)
             .is_some_and(|source| crc32fast::hash(source.as_bytes()) != crc)
       {
@@ -221,9 +233,14 @@ fn query() -> Result<Option<Update>, String> {
          plugins.push(plugin.name);
       }
    }
+   LAUNCHERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone_from(&site.launcher_crcs);
    let update = (loader.is_some() || !plugins.is_empty()).then_some(Update {
       loader,
       loader_crcs: site.loader_crcs,
+      launcher_crcs: site.launcher_crcs,
       plugins,
       plugin_crcs,
    });
@@ -235,29 +252,98 @@ fn query() -> Result<Option<Update>, String> {
    Ok(update)
 }
 
+/// Asks the site on this thread, for callers that act on the answer right
+/// away. `Ok(None)` means up to date.
+pub fn check_blocking() -> Result<Option<Update>, String> {
+   query()
+}
+
+/// The desktop launchers' CRC-32s from the last check, empty before one.
+#[must_use]
+pub fn launcher_crcs() -> BTreeMap<String, u32> {
+   LAUNCHERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+}
+
+/// Downloads `plugins/<asset>` and checks that it starts with `magic` and
+/// has CRC-32 `expected_crc`, for files `version.json` lists without a
+/// version marker (the desktop launchers).
+pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
+   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
+      .map_err(|err| format!("download {asset}: {err}"))?;
+   verify_asset(asset, magic, expected_crc, &bytes)?;
+   Ok(bytes)
+}
+
+fn verify_asset(asset: &str, magic: &[u8], expected: u32, bytes: &[u8]) -> Result<(), String> {
+   if !bytes.starts_with(magic) {
+      return Err(format!("the downloaded {asset} is not what the site lists"));
+   }
+   let actual = crc32fast::hash(bytes);
+   if actual != expected {
+      return Err(format!(
+         "CRC mismatch for {asset} (got {actual:#x}, expected {expected:#x})"
+      ));
+   }
+   Ok(())
+}
+
+/// Downloads loader `asset` for `version` and checks that it starts with
+/// `magic` (the platform's executable header) and passes [`verify_loader`].
+pub fn download_loader(
+   asset: &str,
+   magic: &[u8],
+   version: &str,
+   update: &Update,
+) -> Result<Vec<u8>, String> {
+   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
+      .map_err(|err| format!("download {asset}: {err}"))?;
+   if !bytes.starts_with(magic) {
+      return Err(format!("the downloaded {asset} is not a loader binary"));
+   }
+   verify_loader(asset, version, &bytes, update)?;
+   Ok(bytes)
+}
+
 /// Asks the site in the background. Failures (offline) are only logged.
 pub fn check() {
-   thread::spawn(|| {
-      let update = match query() {
-         Ok(Some(update)) => update,
-         Ok(None) => {
-            log::info!("up to date ({VERSION})");
-            return;
-         },
-         Err(err) => {
-            log::info!("update check: {err}");
-            return;
-         },
-      };
-      log::info!(
-         "update available: loader {:?}, plugins {:?}",
-         update.loader,
-         update.plugins
-      );
+   thread::spawn(check_and_notify);
+}
+
+/// [`check`] on this thread, for callers with more to do once it answers.
+pub fn check_and_notify() {
+   let update = match query() {
+      Ok(Some(update)) => update,
+      Ok(None) => {
+         log::info!("up to date ({VERSION})");
+         return;
+      },
+      Err(err) => {
+         log::info!("update check: {err}");
+         return;
+      },
+   };
+   let restored = restore_permissions(&update);
+   if !restored.is_empty() {
+      log::info!("restored permissions of {restored:?}");
+      forget_updated(&restored);
       if let Some(platform) = crate::platform() {
-         platform.notify(Notice::UpdateAvailable(&update));
+         platform.notify(Notice::PluginsUpdated(&restored));
       }
-   });
+   }
+   let Some(update) = found() else {
+      return;
+   };
+   log::info!(
+      "update available: loader {:?}, plugins {:?}",
+      update.loader,
+      update.plugins
+   );
+   if let Some(platform) = crate::platform() {
+      platform.notify(Notice::UpdateAvailable(&update));
+   }
 }
 
 /// Checks the site on demand for a user click, updating status and showing a
@@ -328,12 +414,13 @@ pub fn apply() {
             platform.update_loader(slot, version, &update);
             return;
          }
-         if update.plugins.is_empty() {
-            let msg = format!("Sunbird {version} is available — restart Sunbird to update.");
-            slot.finish(Some(msg.clone()));
-            crate::toast(&msg);
-            return;
-         }
+         let msg = format!(
+            "Sunbird {version} is available, {}.",
+            platform.loader_update_hint()
+         );
+         slot.finish(Some(msg.clone()));
+         crate::toast(&msg);
+         return;
       }
       let mut updated_plugins = Vec::new();
       let mut failed = Vec::new();
@@ -356,21 +443,7 @@ pub fn apply() {
                },
             }
          }
-         // Drop successfully updated plugins from FOUND.
-         {
-            let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(pending) = guard.as_mut() {
-               pending
-                  .plugins
-                  .retain(|name| !updated_plugins.contains(name));
-               pending
-                  .plugin_crcs
-                  .retain(|name, _| !updated_plugins.contains(name));
-               if pending.loader.is_none() && pending.plugins.is_empty() {
-                  *guard = None;
-               }
-            }
-         }
+         forget_updated(&updated_plugins);
       }
 
       // A failed plugin used to go unreported whenever the loader update below
@@ -392,20 +465,70 @@ pub fn apply() {
    });
 }
 
+/// Drops `updated` from what [`found`] still offers.
+fn forget_updated(updated: &[String]) {
+   let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(pending) = guard.as_mut() {
+      pending.plugins.retain(|name| !updated.contains(name));
+      pending
+         .plugin_crcs
+         .retain(|name, _| !updated.contains(name));
+      if pending.loader.is_none() && pending.plugins.is_empty() {
+         *guard = None;
+      }
+   }
+}
+
+/// Copies from before the `@permissions` line load with no permissions, so an
+/// update that declares some installs at launch instead of waiting for a tap.
+fn restore_permissions(update: &Update) -> Vec<String> {
+   if update.loader.is_some() {
+      return Vec::new();
+   }
+   let declares = |source: &str| {
+      source
+         .parse::<Permissions>()
+         .is_ok_and(|permissions| !permissions.declared().is_empty())
+   };
+   let mut restored = Vec::new();
+   for name in &update.plugins {
+      if crate::source(name).is_none_or(|source| declares(&source)) {
+         continue;
+      }
+      let installed =
+         download_plugin(name, update.plugin_crcs.get(name).copied()).and_then(|source| {
+            if !declares(&source) {
+               return Ok(false);
+            }
+            install_update(name, source).map(|()| true)
+         });
+      match installed {
+         Ok(true) => restored.push(name.clone()),
+         Ok(false) => {},
+         Err(err) => log::error!("restoring {name}'s permissions failed: {err}"),
+      }
+   }
+   restored
+}
+
 fn update_plugin(name: &str, expected_crc: Option<u32>) -> Result<(), String> {
-   let source = download_plugin(name, expected_crc)?;
+   install_update(name, download_plugin(name, expected_crc)?)
+}
+
+fn install_update(name: &str, source: String) -> Result<(), String> {
    if let Some(min) = crate::Header::from(source.as_str()).min_sunbird
       && outdated(&min)
    {
-      return Err(format!("needs Sunbird {min}, update Phoenix Unlock first"));
+      return Err(format!("needs Sunbird {min}, update Sunbird first"));
    }
    same_reach(name, &source)?;
    crate::save_source(name, source).map_err(|err| err.to_string())
 }
 
 /// Refuses an update that declares more than the running copy and the
-/// bundled one, since the user agreed only to what those reach. Copies from
-/// before permission lines declare nothing, and would otherwise never update.
+/// bundled one, since the user agreed only to what those reach. A running
+/// copy that declares nothing was installed before the `@permissions` line,
+/// so its update takes what it declares.
 fn same_reach(name: &str, source: &str) -> Result<(), String> {
    let Some(running) = crate::source(name) else {
       return Ok(());
@@ -413,23 +536,30 @@ fn same_reach(name: &str, source: &str) -> Result<(), String> {
    let newer = source
       .parse::<Permissions>()
       .map_err(|err| err.to_string())?;
-   let widened = |copy: &str| {
+   let parse = |copy: &str| {
       copy
          .parse::<Permissions>()
-         .unwrap_or_else(|_| Permissions::Declared(Declared::default()))
-         .widened(&newer)
+         .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new()))
    };
-   let mut added = widened(&running);
+   let current = parse(&running);
+   if current.declared().is_empty() {
+      return Ok(());
+   }
+   let mut added = current.widened(&newer);
    if let Some(bundled) = crate::bundled_source(name) {
-      let past_bundled = widened(&bundled);
-      added.retain(|grant| past_bundled.contains(grant));
+      let past_bundled = parse(&bundled).widened(&newer);
+      added.retain(|permission| past_bundled.contains(permission));
    }
    if added.is_empty() {
       return Ok(());
    }
    Err(format!(
       "the update asks for {}, remove it and install it again from the plugin list to allow that",
-      added.join(", ")
+      added
+         .iter()
+         .map(Permission::to_string)
+         .collect::<Vec<_>>()
+         .join(" ")
    ))
 }
 
@@ -543,4 +673,54 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
    }
    let _ = fs::remove_dir_all(&dir);
    log::info!("moved in the plugins staged for {}", version.trim());
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn update(loader_crcs: &[(&str, u32)]) -> Update {
+      Update {
+         loader:        None,
+         loader_crcs:   loader_crcs
+            .iter()
+            .map(|&(name, crc)| (name.to_owned(), crc))
+            .collect(),
+         launcher_crcs: BTreeMap::new(),
+         plugins:       Vec::new(),
+         plugin_crcs:   BTreeMap::new(),
+      }
+   }
+
+   #[test]
+   fn reads_launcher_crcs() {
+      let site = serde_json::from_str::<Site>(
+         r#"{"loader": "1", "launcher_crcs": {"sunbird-linux.sh": 42}, "plugins": {}}"#,
+      )
+      .unwrap();
+      assert_eq!(site.launcher_crcs.get("sunbird-linux.sh"), Some(&42));
+      let old = serde_json::from_str::<Site>(r#"{"loader": "1", "plugins": {}}"#).unwrap();
+      assert!(old.launcher_crcs.is_empty() && old.loader_crcs.is_empty());
+   }
+
+   #[test]
+   fn verifies_assets() {
+      let script = b"#!/bin/sh\necho hi\n";
+      let crc = crc32fast::hash(script);
+      assert!(verify_asset("a.sh", b"#!/bin/sh", crc, script).is_ok());
+      assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
+      assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
+   }
+
+   #[test]
+   fn verifies_loaders() {
+      let dll = b"MZ...phoenix-version:2026.1-abc;...";
+      let crc = crc32fast::hash(dll);
+      let listed = update(&[("phoenix-windows-x86_64.dll", crc)]);
+      assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.1-abc", dll, &listed).is_ok());
+      assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.2-def", dll, &listed).is_err());
+      assert!(verify_loader("libphoenix-linux-x86_64.so", "2026.1-abc", dll, &listed).is_err());
+      let wrong = update(&[("phoenix-windows-x86_64.dll", crc ^ 1)]);
+      assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.1-abc", dll, &wrong).is_err());
+   }
 }

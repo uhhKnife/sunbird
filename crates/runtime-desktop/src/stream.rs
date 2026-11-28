@@ -82,7 +82,7 @@ fn install_theme_perk(image: &Image<'static>) {
          return;
       },
    };
-   let Some(prologue) = desktop::Prologues::of(Abi::of(image)).perks else {
+   let Some(_) = desktop::Prologues::of(Abi::of(image)).perks else {
       return;
    };
    let _ = THEME_FIELD.set(perk.field);
@@ -92,8 +92,6 @@ fn install_theme_perk(image: &Image<'static>) {
    let trampoline = match unsafe {
       image.hook_entry(
          perk.accessor,
-         prologue.pattern,
-         prologue.len,
          perks as *const () as usize,
       )
    } {
@@ -140,7 +138,7 @@ fn install_feature(image: &Image<'static>) {
          return;
       },
    };
-   let Some(prologue) = desktop::Prologues::of(Abi::of(image)).premium_feature else {
+   let Some(_) = desktop::Prologues::of(Abi::of(image)).premium_feature else {
       log::info!("stream feature: no prologue for this ABI, the HD preset stays locked");
       return;
    };
@@ -151,7 +149,7 @@ fn install_feature(image: &Image<'static>) {
       },
       None => log::warn!("premium feature: tier lists changed, Nitro app icons stay locked"),
    }
-   if !hook_feature(image, found.func, prologue) {
+   if !hook_feature(image, found.func) {
       return;
    }
    log::info!(
@@ -202,14 +200,12 @@ unsafe extern "C" {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn hook_feature(image: &Image<'static>, func: usize, prologue: desktop::Prologue) -> bool {
+fn hook_feature(image: &Image<'static>, func: usize) -> bool {
    // SAFETY: runs before Discord's threads, and the detour keeps the leaf's
    // registers and arguments.
    let trampoline = match unsafe {
       image.hook_entry(
          func,
-         prologue.pattern,
-         prologue.len,
          phoenix_can_use as *const () as usize,
       )
    } {
@@ -225,7 +221,7 @@ fn hook_feature(image: &Image<'static>, func: usize, prologue: desktop::Prologue
 
 // Only Win64 has a prologue, so this is never reached elsewhere.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
-fn hook_feature(_image: &Image<'static>, _func: usize, _prologue: desktop::Prologue) -> bool {
+fn hook_feature(_image: &Image<'static>, _func: usize) -> bool {
    false
 }
 
@@ -237,7 +233,7 @@ fn install_quality(image: &Image<'static>) {
          return;
       },
    };
-   let Some(prologue) = desktop::Prologues::of(Abi::of(image)).stream_quality else {
+   let Some(_) = desktop::Prologues::of(Abi::of(image)).stream_quality else {
       log::info!("stream quality: no prologue for this ABI, tiers stay locked");
       return;
    };
@@ -246,8 +242,6 @@ fn install_quality(image: &Image<'static>) {
    let trampoline = match unsafe {
       image.hook_entry(
          func,
-         prologue.pattern,
-         prologue.len,
          can_stream as *const () as usize,
       )
    } {

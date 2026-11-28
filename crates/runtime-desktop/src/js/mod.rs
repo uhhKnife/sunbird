@@ -1,6 +1,8 @@
 //! The desktop share of the `phoenix` object: `phoenix.ui` and message
 //! accessories, and `phoenix.native` for the console.
 
+pub mod commands;
+pub mod fonts;
 pub mod native;
 pub mod themes;
 pub mod ui;
@@ -17,25 +19,35 @@ use rquickjs::{
    JsLifetime,
 };
 
-#[cfg(target_arch = "x86_64")]
-use crate::counts::{
-   self,
-   Count,
-};
 use crate::{
    accessories,
+   call_idle::{
+      self,
+      Timer,
+   },
    composer,
    context_menu,
+   counts::{
+      self,
+      Count,
+   },
    double_click,
    emoji,
-   js::ui::{
-      DesktopAccessory,
-      DesktopAction,
-      DesktopMember,
+   js::{
+      commands::Registered,
+      ui::{
+         DesktopAccessory,
+         DesktopAction,
+         DesktopMember,
+      },
    },
    members::Place,
    shortcuts,
    sidebar,
+   spotify::{
+      self,
+      Tweak,
+   },
    sticker,
    stream,
    toolbar,
@@ -60,25 +72,32 @@ pub struct Desktop<'js> {
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers:      RefCell<Vec<(u64, String)>>,
+   /// `phoenix.messages.onStickerPick` handlers by id and plugin.
+   pub sticker_pickers:    RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
    pub double_taps:        RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.hide` holds by id and plugin.
    pub hides:              RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.collapseChannels` holds by id and plugin.
    pub collapses:          RefCell<Vec<(u64, String)>>,
+   /// `phoenix.spotify` holds by id, plugin and tweak.
+   pub spotify:            RefCell<Vec<(u64, String, Tweak)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.addComposerButton` presses by id and plugin.
+   pub composer_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addShortcut` handlers by id and plugin.
    pub shortcuts:          RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
-   /// `phoenix.messages.unlockStickers` holds by id and plugin.
-   pub sticker_unlocks:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.stream.unlockQuality` handles by id and plugin.
    pub stream_unlocks:     RefCell<Vec<(u64, String)>>,
    /// `phoenix.appearance.unlockNitro` handles by id and plugin.
    pub appearance_unlocks: RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.hideCount` holds by id and plugin.
-   #[cfg(target_arch = "x86_64")]
    pub hidden_counts:      RefCell<Vec<(u64, String, Count)>>,
+   /// `phoenix.ui.disableCallIdle` holds by id and plugin.
+   pub idle_off:           RefCell<Vec<(u64, String, Timer)>>,
+   /// `phoenix.commands.register` commands by lowercase name.
+   pub commands:           RefCell<HashMap<String, Registered<'js>>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -97,9 +116,9 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
 }
 
 /// Drops the accessories, member decorations, context menu actions, open page
-/// callbacks, banners, emoji pick handlers, hidden counts, sidebar collapses,
-/// header buttons and shortcuts `name` registered and redraws Discord without
-/// them.
+/// callbacks, banners, emoji pick handlers, hidden counts, call idle holds,
+/// sidebar collapses, header and composer buttons and shortcuts `name`
+/// registered and redraws Discord without them.
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
@@ -149,6 +168,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    emoji::unlock(!pickers.is_empty());
    drop(pickers);
 
+   registry.sticker_pickers.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   sticker::set_active(!registry.sticker_pickers.borrow().is_empty());
+
    let mut taps = registry.double_taps.borrow_mut();
    taps.retain(|(_, plugin, _)| plugin != name);
    double_click::set_active(!taps.is_empty());
@@ -162,10 +184,6 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       !held
    });
 
-   let mut unlocks = registry.sticker_unlocks.borrow_mut();
-   unlocks.retain(|(_, plugin)| plugin != name);
-   sticker::unlock(!unlocks.is_empty());
-
    let mut stream_unlocks = registry.stream_unlocks.borrow_mut();
    stream_unlocks.retain(|(_, plugin)| plugin != name);
    stream::unlock(!stream_unlocks.is_empty());
@@ -174,6 +192,14 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       let held = plugin == name;
       if held {
          sidebar::collapse(false);
+      }
+      !held
+   });
+
+   registry.spotify.borrow_mut().retain(|&(_, ref plugin, tweak)| {
+      let held = plugin == name;
+      if held {
+         spotify::release(tweak);
       }
       !held
    });
@@ -189,6 +215,8 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
          !held
       });
 
+   ui::unload_composer_buttons(&registry, name);
+
    registry
       .shortcuts
       .borrow_mut()
@@ -200,16 +228,19 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
          !held
       });
 
-   #[cfg(target_arch = "x86_64")]
-   {
-      let mut hidden = registry.hidden_counts.borrow_mut();
-      hidden.retain(|(_, plugin, _)| plugin != name);
-      counts::hide(hidden.iter().map(|&(.., count)| count));
-   }
+   let mut hidden = registry.hidden_counts.borrow_mut();
+   hidden.retain(|(_, plugin, _)| plugin != name);
+   counts::hide(hidden.iter().map(|&(.., count)| count));
 
    let mut appearance_unlocks = registry.appearance_unlocks.borrow_mut();
    appearance_unlocks.retain(|(_, plugin)| plugin != name);
    stream::unlock_appearance(!appearance_unlocks.is_empty());
 
+   let mut off = registry.idle_off.borrow_mut();
+   off.retain(|(_, plugin, _)| plugin != name);
+   call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
+
+   commands::unload(&registry, name);
+   fonts::unload(name);
    themes::unload(name);
 }

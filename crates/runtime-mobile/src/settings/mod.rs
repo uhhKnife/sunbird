@@ -8,14 +8,16 @@
 
 mod actions;
 mod batch;
+mod cards;
 mod code;
 mod console;
 mod pages;
 mod plugin;
 mod render;
 mod rows;
-mod theme;
+pub mod theme;
 mod tree;
+#[cfg(target_os = "android")] mod updater;
 
 use std::{
    collections::{
@@ -104,6 +106,11 @@ enum Press {
    ApplyUpdate,
    /// The site, to get the update [`crate::update`] found.
    OpenSite,
+   /// The page that updates Discord itself, and starting that update.
+   OpenDiscordUpdate,
+   StartDiscordUpdate,
+   /// A progress bar's track, which reports its width for its fill's spring.
+   Measure,
    ToggleStaff,
    ToggleRemoteShell,
    Back,
@@ -116,6 +123,7 @@ enum PageKind {
    Install,
    Plugin(usize),
    Code(usize),
+   DiscordUpdate,
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the
@@ -313,7 +321,23 @@ pub fn start() {
          }
       }
    });
+   #[cfg(target_os = "android")]
+   thread::spawn(|| {
+      // Sunbird's banner first, since a banner replaces the one showing.
+      phoenix_runtime::update::check_and_notify();
+      crate::discord_update::check();
+   });
+   #[cfg(not(target_os = "android"))]
    phoenix_runtime::update::check();
+}
+
+/// Opens the Discord update page on the worker, over the main page.
+#[cfg(target_os = "android")]
+fn open_discord_update() {
+   if let Some(worker) = WORKER.get() {
+      let _ = worker.send(Job::Press(Press::OpenMain));
+      let _ = worker.send(Job::Press(Press::OpenDiscordUpdate));
+   }
 }
 
 /// Rebuilds the open pages, for state that changed outside them.

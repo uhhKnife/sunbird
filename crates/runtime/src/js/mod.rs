@@ -96,6 +96,7 @@ use crate::{
    },
    permissions::{
       Links,
+      Permission,
       Permissions,
       UrlHost,
       url_host,
@@ -146,6 +147,19 @@ impl SeenUrls {
 /// take, since grants are looked up by name.
 const CONSOLE: &str = "console";
 
+/// `phoenix.platform`, the client the runtime is built into.
+const PLATFORM: &str = if cfg!(target_os = "android") {
+   "android"
+} else if cfg!(target_os = "ios") {
+   "ios"
+} else if cfg!(windows) {
+   "windows"
+} else if cfg!(target_os = "macos") {
+   "macos"
+} else {
+   "linux"
+};
+
 pub struct Engine {
    runtime:  Runtime,
    context:  Context,
@@ -182,12 +196,14 @@ impl Budget {
    }
 }
 
+#[derive(Clone)]
 struct Loaded {
    source: String,
    origin: Origin,
    state:  PluginState,
 }
 
+#[derive(Clone)]
 enum Origin {
    Bundled,
    /// Read from `home/plugins`, so the user can delete it.
@@ -265,9 +281,9 @@ pub struct Registry<'js> {
    /// `phoenix.onUnload` callbacks, run when the plugin is turned off,
    /// reloaded or removed.
    unloads:            RefCell<HashMap<String, Vec<Function<'js>>>>,
-   /// The resolve and reject of each promise a worker thread will settle, by
-   /// id.
-   pending:            RefCell<HashMap<u64, (Function<'js>, Function<'js>)>>,
+   /// The plugin, resolve and reject of each promise a worker thread will
+   /// settle, by id.
+   pending:            RefCell<HashMap<u64, (String, Function<'js>, Function<'js>)>>,
    /// `phoenix.discord.onRequest` interceptors, by id.
    request_hooks:      RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.discord.onResponse` interceptors, by id.
@@ -413,12 +429,14 @@ impl Engine {
       self.plugins.get(name).map(|loaded| loaded.source.clone())
    }
 
-   /// The bundled copy an installed one replaced.
+   /// The bundled copy, whether it runs or an installed one replaced it.
    #[must_use]
    pub fn bundled(&self, name: &str) -> Option<String> {
-      match &self.plugins.get(name)?.origin {
+      let loaded = self.plugins.get(name)?;
+      match &loaded.origin {
+         Origin::Bundled => Some(loaded.source.clone()),
          Origin::Replacing(bundled) => Some(bundled.clone()),
-         Origin::Bundled | Origin::Installed => None,
+         Origin::Installed => None,
       }
    }
 
@@ -459,7 +477,7 @@ impl Engine {
                   permissions: loaded
                      .source
                      .parse::<Permissions>()
-                     .map_or_else(|_| Vec::new(), |permissions| permissions.grants()),
+                     .map_or_else(|_| Vec::new(), |permissions| permissions.declared()),
                }
             })
             .collect()
@@ -478,7 +496,7 @@ impl Engine {
          .and_then(|source| {
             if let Some(min) = Header::from(source).min_sunbird.filter(|min| outdated(min)) {
                return Err(Error::Js(format!(
-                  "needs Sunbird {min}, update Phoenix Unlock first"
+                  "needs Sunbird {min}, update Sunbird first"
                )));
             }
             source
@@ -530,6 +548,10 @@ impl Engine {
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
          registry
+            .pending
+            .borrow_mut()
+            .retain(|_, (plugin, ..)| plugin != name);
+         registry
             .request_hooks
             .borrow_mut()
             .retain(|_, (plugin, _)| plugin != name);
@@ -580,7 +602,12 @@ impl Engine {
 
    /// Adds `name` or replaces its source, then runs it unless the user turned
    /// it off.
-   pub fn install(&mut self, name: &str, source: String) {
+   ///
+   /// New code that throws while starting is dropped and its error returned.
+   /// The version that ran before runs again, and a new plugin is not added.
+   /// Over a version that already failed, the new code stays.
+   pub fn install(&mut self, name: &str, source: String) -> Result<(), String> {
+      let previous = self.plugins.get(name).cloned();
       let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
          loaded.install(source);
          loaded.state.is_on()
@@ -590,9 +617,32 @@ impl Engine {
          self.plugins.insert(name.to_owned(), loaded);
          true
       };
-      if enabled {
-         self.unload(name);
-         self.eval(name);
+      if !enabled {
+         return Ok(());
+      }
+      self.unload(name);
+      self.eval(name);
+      let Some(error) = self
+         .plugins
+         .get(name)
+         .and_then(|loaded| loaded.state.error())
+         .map(str::to_owned)
+      else {
+         return Ok(());
+      };
+      match previous {
+         Some(previous) if matches!(previous.state, PluginState::On) => {
+            self.unload(name);
+            self.plugins.insert(name.to_owned(), previous);
+            self.eval(name);
+            Err(error)
+         },
+         Some(_) => Ok(()),
+         None => {
+            self.unload(name);
+            self.plugins.remove(name);
+            Err(error)
+         },
       }
    }
 
@@ -721,6 +771,9 @@ pub fn image_allowed(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
 
 /// Whether `plugin`'s rewrite of `before` into `after` adds a URL reaching a
 /// host it may not point Discord at, logging the refusal.
+///
+/// A URL Discord sent elsewhere counts too, like a message a plugin fetched to
+/// fill a page.
 #[must_use]
 pub fn rewrite_refused(
    ctx: &Ctx<'_>,
@@ -729,12 +782,18 @@ pub fn rewrite_refused(
    before: &Links,
    after: &Links,
 ) -> bool {
+   let registry = ctx.userdata::<Registry<'_>>();
+   let seen = |url: &str| {
+      registry
+         .as_ref()
+         .is_some_and(|registry| registry.seen.borrow().contains(url))
+   };
    let Some(host) = granted(ctx, plugin).map_or(Some(UrlHost::Unreadable), |permissions| {
-      permissions.added(before, after)
+      permissions.added(before, after, seen)
    }) else {
       return false;
    };
-   log::error!("[{plugin}] {what}: dropped a rewrite adding {host}, not on its // @fetch line");
+   log::error!("[{plugin}] {what}: dropped a rewrite adding {host}, and it lacks http");
    true
 }
 
@@ -771,7 +830,7 @@ pub fn checked_icon(
          Err(Exception::throw_type(
             ctx,
             &format!(
-               "{}: images load only from Discord's CDN or a host on the plugin's // @fetch line",
+               "{}: images off Discord's CDN need http on the plugin's // @permissions line",
                url_host(&uri).as_deref().unwrap_or("icon")
             ),
          ))
@@ -860,9 +919,10 @@ fn api<'js>(
    if let Some(platform) = crate::platform() {
       platform.api(ctx, plugin, permissions, &api, &messages)?;
    }
-   if permissions.messages() {
+   if permissions.allows(Permission::Messages) {
       api.set("messages", messages)?;
    }
+   api.set("platform", PLATFORM)?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
    api.set("settings", settings_object(ctx, plugin)?)?;
@@ -880,11 +940,12 @@ fn api<'js>(
          Ok::<_, rquickjs::Error>(())
       })?,
    )?;
-   if permissions.stores() {
-      api.set("stores", stores_object(ctx)?)?;
+   if permissions.allows(Permission::Gateway) {
+      api.set("stores", stores_object(ctx, plugin)?)?;
    }
    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
    let granted = Arc::clone(permissions);
+   let owner = plugin.to_owned();
    api.set(
       "fetch",
       Function::new(
@@ -894,12 +955,12 @@ fn api<'js>(
                return Err(Exception::throw_message(
                   &ctx,
                   &format!(
-                     "{}: add this host to the plugin's // @fetch line",
+                     "{}: add http to the plugin's // @permissions line",
                      url_host(&url).as_deref().unwrap_or("fetch")
                   ),
                ));
             }
-            start_fetch(&ctx, url, init.0)
+            start_fetch(&ctx, &owner, url, init.0)
          },
       )?,
    )?;
@@ -938,6 +999,35 @@ fn log_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
    Ok(log)
 }
 
+/// The name and source of every `*.js` file in `dir`. A file that cannot be
+/// read is logged and left out, so one bad download keeps no other plugin off.
+fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {
+   let paths = match fs::read_dir(dir) {
+      Ok(entries) => {
+         entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io_error(dir))?
+      },
+      Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+      Err(err) => return Err(io_error(dir)(err)),
+   };
+   let mut found = Vec::new();
+   for path in paths.iter().map(fs::DirEntry::path) {
+      let Some(name) = path
+         .file_stem()
+         .and_then(|stem| stem.to_str())
+         .filter(|_| path.extension().is_some_and(|ext| ext == "js"))
+      else {
+         continue;
+      };
+      match fs::read_to_string(&path) {
+         Ok(source) => found.push((name.to_owned(), source)),
+         Err(err) => log::error!("{}: {err}, loading the other plugins", path.display()),
+      }
+   }
+   Ok(found)
+}
+
 /// Evaluates `bundled` plus every `*.js` file in the plugins directory, in name
 /// order, skipping the ones the user turned off.
 #[expect(
@@ -962,35 +1052,17 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
       platform.staff(&state.image);
    }
 
-   let dir = state.plugins_dir();
    let mut plugins = bundled
       .into_iter()
       .map(|plugin| {
          (plugin.name, Loaded::new(plugin.source, Origin::Bundled))
       })
       .collect::<BTreeMap<String, Loaded>>();
-   let paths = match fs::read_dir(&dir) {
-      Ok(entries) => {
-         entries
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(io_error(&dir))?
-      },
-      Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
-      Err(err) => return Err(io_error(&dir)(err)),
-   };
-   for path in paths.iter().map(fs::DirEntry::path) {
-      let Some(name) = path
-         .file_stem()
-         .and_then(|stem| stem.to_str())
-         .filter(|_| path.extension().is_some_and(|ext| ext == "js"))
-      else {
-         continue;
-      };
-      let source = fs::read_to_string(&path).map_err(io_error(&path))?;
-      match plugins.get_mut(name) {
+   for (name, source) in installed(&state.plugins_dir())? {
+      match plugins.get_mut(&name) {
          Some(loaded) => loaded.install(source),
          None => {
-            plugins.insert(name.to_owned(), Loaded::new(source, Origin::Installed));
+            plugins.insert(name, Loaded::new(source, Origin::Installed));
          },
       }
    }
@@ -1031,4 +1103,51 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
             .is_some_and(|loaded| matches!(loaded.state, PluginState::On))
       })
       .collect())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_file_that_cannot_be_read_leaves_the_other_plugins() {
+      let dir = std::env::temp_dir().join(format!("phoenix-installed-{}", std::process::id()));
+      fs::create_dir_all(&dir).unwrap();
+      fs::write(dir.join("works.js"), "const works = 1;").unwrap();
+      fs::write(dir.join("broken.js"), [0xFF, 0xFE, 0x00]).unwrap();
+      fs::write(dir.join("notes.txt"), "not a plugin").unwrap();
+      let found = installed(&dir);
+      fs::remove_dir_all(&dir).unwrap();
+      assert_eq!(found.unwrap(), [(
+         "works".to_owned(),
+         "const works = 1;".to_owned()
+      )]);
+   }
+
+   #[test]
+   fn a_missing_directory_has_no_plugins() {
+      let dir = std::env::temp_dir().join("phoenix-installed-missing-directory");
+      assert_eq!(installed(&dir).unwrap(), Vec::<(String, String)>::new());
+   }
+
+   fn loaded(state: PluginState) -> Loaded {
+      let mut loaded = Loaded::new("const works = 1;".to_owned(), Origin::Installed);
+      loaded.state = state;
+      loaded
+   }
+
+   #[test]
+   fn code_for_a_plugin_that_is_off_is_saved_without_running() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine
+         .plugins
+         .insert("p".to_owned(), loaded(PluginState::Off));
+      let broken = "throw new Error('boom');";
+      assert!(engine.install("p", broken.to_owned()).is_ok());
+      assert_eq!(engine.source("p").as_deref(), Some(broken));
+      assert!(matches!(
+         engine.plugins.get("p").map(|loaded| &loaded.state),
+         Some(PluginState::Off)
+      ));
+   }
 }

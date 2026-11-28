@@ -1,9 +1,6 @@
 export default {
    description: "Adds a toggle to automatically spoiler everything you send",
-   version: "1.2.2",
+   version: "1.3.0",
    author: "cmdr-chara",
-   permissions: {
-      discord: ["POST /channels/*/messages"],
-      messages: true,
-   },
+   permissions: ["discord", "messages"],
 } satisfies Phoenix.Manifest;

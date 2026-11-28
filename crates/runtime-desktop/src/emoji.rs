@@ -11,15 +11,8 @@ use std::sync::{
    },
 };
 
-use phoenix_hook::{
-   image::Image,
-   x86::Abi,
-};
-use phoenix_sigs::{
-   desktop,
-   index::Index,
-   locate,
-};
+use phoenix_hook::image::Image;
+use phoenix_sigs::locate;
 
 /// `getEmojiUnavailableReason(&Emoji, &EmojiContext) -> u8`.
 type CheckFn = unsafe extern "C" fn(*const u8, *const u8) -> u8;
@@ -34,31 +27,24 @@ static UNLOCKED: AtomicBool = AtomicBool::new(false);
 static CHECK: OnceLock<(CheckFn, usize)> = OnceLock::new();
 
 /// Hooks the check from [`crate::prepare`], before Discord's threads run.
-pub fn install(image: &Image<'static>, ix: &Index<'_>) {
-   let found = match locate::emoji_check(ix) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("locate::emoji_check", || locate::emoji_check(ix)) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("emoji check: {err}, Nitro-locked emojis stay locked");
          return;
       },
    };
-   let prologue = desktop::Prologues::of(Abi::of(image)).emoji_check;
    // SAFETY: runs before Discord's threads, and the detour has the check's
    // ABI.
-   let trampoline = match unsafe {
-      image.hook_entry(
-         found.func,
-         prologue.pattern,
-         prologue.len,
-         unavailable_reason as *const () as usize,
-      )
-   } {
-      Ok(trampoline) => trampoline,
-      Err(err) => {
-         log::warn!("emoji check: {err}");
-         return;
-      },
-   };
+   let trampoline =
+      match unsafe { image.hook_entry(found.func, unavailable_reason as *const () as usize) } {
+         Ok(trampoline) => trampoline,
+         Err(err) => {
+            log::warn!("emoji check: {err}");
+            return;
+         },
+      };
    // SAFETY: the trampoline replays the displaced instructions and continues
    // in the check.
    let original = unsafe { std::mem::transmute::<usize, CheckFn>(trampoline) };

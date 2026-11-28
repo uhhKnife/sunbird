@@ -15,7 +15,10 @@ use std::{
       BufWriter,
       Write,
    },
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    thread,
 };
 
@@ -29,20 +32,25 @@ use phoenix_runtime::update::{
 /// Where the signed update waits for Android's installer, under the app's
 /// `files` directory, which Discord's `FileProvider` shares.
 const UPDATE_APK: &str = "phoenix-update.apk";
+/// Where a Discord update waits, apart from the loader's so neither updater
+/// overwrites what the other handed to the installer.
+pub const DISCORD_UPDATE_APK: &str = "discord-update.apk";
 
+/// Named as `loader_crcs` lists it, without the `plugins/` prefix.
 const LOADER_ASSET: &str = if cfg!(target_arch = "x86_64") {
-   "plugins/libphoenix-x86_64.so"
+   "libphoenix-x86_64.so"
 } else if cfg!(target_arch = "arm") {
-   "plugins/libphoenix-armv7.so"
+   "libphoenix-armv7.so"
 } else {
-   "plugins/libphoenix-arm64.so"
+   "libphoenix-arm64.so"
 };
+const ELF: &[u8] = b"\x7fELF";
 
 /// Stages `update`'s plugins for loader `version`, then installs it.
 pub fn install(slot: Slot, version: &str, update: &Update) {
    slot.step("Downloading plugins...");
    let _ = update::stage_plugins(version, update);
-   run_loader_self_update(slot);
+   run_loader_self_update(slot, || listed(version, update));
 }
 
 /// Runs the in-app loader self-update directly against the site's current
@@ -52,11 +60,11 @@ pub fn self_update_from_site() {
       log::info!("self-update: already running");
       return;
    };
-   thread::spawn(move || run_loader_self_update(slot));
+   thread::spawn(move || run_loader_self_update(slot, download));
 }
 
-fn run_loader_self_update(slot: Slot) {
-   match self_update(&slot) {
+fn run_loader_self_update(slot: Slot, loader: impl FnOnce() -> Result<patcher::Library, String>) {
+   match self_update(&slot, loader) {
       Ok(()) => slot.finish(None),
       Err(message) => {
          log::error!("self-update: {message}");
@@ -66,19 +74,14 @@ fn run_loader_self_update(slot: Slot) {
    }
 }
 
-fn self_update(slot: &Slot) -> Result<(), String> {
+fn self_update(
+   slot: &Slot,
+   loader: impl FnOnce() -> Result<patcher::Library, String>,
+) -> Result<(), String> {
    slot.step("Downloading loader...");
-   let _ = crate::picker::toast("Downloading Phoenix Unlock update...");
+   let _ = crate::picker::toast("Downloading Sunbird update...");
 
-   let url = format!("{}{LOADER_ASSET}", update::ASSETS);
-   let bytes =
-      phoenix_runtime::fetch::get(&url).map_err(|err| format!("Download failed: {err}"))?;
-   if !bytes.starts_with(b"\x7fELF") || memmem::find(&bytes, b"phoenix-version:").is_none() {
-      return Err("Downloaded loader is invalid".to_owned());
-   }
-
-   let loader = patcher::Library::new(patcher::LOADER, bytes)
-      .map_err(|err| format!("Downloaded loader is invalid: {err}"))?;
+   let loader = loader()?;
    let base = crate::host::base_apk().map_err(|err| format!("Self-update failed: {err}"))?;
    if installed_from_splits(&base) {
       let _ = crate::picker::open(update::SITE);
@@ -86,14 +89,43 @@ fn self_update(slot: &Slot) -> Result<(), String> {
    }
 
    slot.step("Signing the update...");
-   let state = phoenix_runtime::state().ok_or("Self-update failed: phoenix has not started")?;
-   let files = crate::install::files_dir().unwrap_or_else(|| state.files_dir());
-   fs::create_dir_all(&files)
-      .map_err(|err| format!("Self-update failed: {}: {err}", files.display()))?;
-   let path = files.join(UPDATE_APK);
+   let path = update_path(UPDATE_APK).map_err(|err| format!("Self-update failed: {err}"))?;
    write_update(&base, &loader, &path).map_err(|err| format!("Self-update failed: {err}"))?;
    slot.step("Opening Android's installer...");
    crate::install::open(&path).map_err(|err| format!("Self-update failed: {err}"))
+}
+
+/// The loader for `version`, which a release landing after the check replaces
+/// on the site.
+fn listed(version: &str, update: &Update) -> Result<patcher::Library, String> {
+   let bytes = update::download_loader(LOADER_ASSET, ELF, version, update)
+      .map_err(|err| format!("Download failed: {err}"))?;
+   library(bytes)
+}
+
+/// The site's loader for this phone's ABI, whatever version it is.
+pub fn download() -> Result<patcher::Library, String> {
+   let url = format!("{}plugins/{LOADER_ASSET}", update::ASSETS);
+   let bytes =
+      phoenix_runtime::fetch::get(&url).map_err(|err| format!("Download failed: {err}"))?;
+   if !bytes.starts_with(ELF) || memmem::find(&bytes, b"phoenix-version:").is_none() {
+      return Err("Downloaded loader is invalid".to_owned());
+   }
+   library(bytes)
+}
+
+fn library(bytes: Vec<u8>) -> Result<patcher::Library, String> {
+   patcher::Library::new(patcher::LOADER, bytes)
+      .map_err(|err| format!("Downloaded loader is invalid: {err}"))
+}
+
+/// Where signed update `name` waits for Android's installer, its directory
+/// made.
+pub fn update_path(name: &str) -> Result<PathBuf, String> {
+   let state = phoenix_runtime::state().ok_or("phoenix has not started")?;
+   let files = crate::install::files_dir().unwrap_or_else(|| state.files_dir());
+   fs::create_dir_all(&files).map_err(|err| format!("{}: {err}", files.display()))?;
+   Ok(files.join(name))
 }
 
 /// Whether the app runs from split APKs, which sit next to `base`.
@@ -117,6 +149,11 @@ fn installed_from_splits(base: &str) -> bool {
 fn write_update(base: &str, loader: &patcher::Library, path: &Path) -> Result<(), String> {
    let map = crate::host::Map::open(base).map_err(|err| format!("{base}: {err}"))?;
    let apk = patcher::swap_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
+   write_apk(&apk, path)
+}
+
+/// Writes `apk` to `path`.
+pub fn write_apk(apk: &patcher::Apk<'_>, path: &Path) -> Result<(), String> {
    let mut file =
       BufWriter::new(File::create(path).map_err(|err| format!("{}: {err}", path.display()))?);
    for part in apk.parts() {
@@ -128,10 +165,10 @@ fn write_update(base: &str, loader: &patcher::Library, path: &Path) -> Result<()
 /// Deletes an update Android's installer has had its chance at, since it is as
 /// big as the app.
 pub fn forget_update(files: &Path) {
-   let _ = fs::remove_file(files.join(UPDATE_APK));
-   if let Some(real) = crate::install::files_dir()
-      && real != files
-   {
-      let _ = fs::remove_file(real.join(UPDATE_APK));
+   let real = crate::install::files_dir().filter(|real| real != files);
+   for dir in [Some(files), real.as_deref()].into_iter().flatten() {
+      for name in [UPDATE_APK, DISCORD_UPDATE_APK] {
+         let _ = fs::remove_file(dir.join(name));
+      }
    }
 }

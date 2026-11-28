@@ -14,7 +14,9 @@ use crate::{
       Engine,
       Registry,
       http::response_object,
+      saw,
    },
+   permissions::Links,
    store,
 };
 
@@ -26,11 +28,21 @@ impl Engine {
          let Some((resolve, reject)) = ctx
             .userdata::<Registry<'_>>()
             .and_then(|registry| registry.pending.borrow_mut().remove(&id))
+            .map(|(_, resolve, reject)| (resolve, reject))
          else {
             return;
          };
          let value: rquickjs::Result<Result<Value<'_>, String>> = match settlement {
-            Settlement::Fetch(Ok(response)) | Settlement::Discord(Ok(response)) => {
+            Settlement::Fetch(Ok(response)) => {
+               response_object(&ctx, &response).map(|object| Ok(object.into_value()))
+            },
+            Settlement::Discord(Ok(response)) => {
+               // Discord's reply, so its URLs vouch for a plugin's rewrites as the
+               // app's own replies do. Not its errors, which quote back whatever
+               // value the plugin sent.
+               if (200..300).contains(&response.status) {
+                  saw(&ctx, &Links::scan(&String::from_utf8_lossy(&response.body)));
+               }
                response_object(&ctx, &response).map(|object| Ok(object.into_value()))
             },
             Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
@@ -44,10 +56,14 @@ impl Engine {
                   .and_then(|json| ctx.json_parse(json))
                   .map(Ok)
             },
-            Settlement::Json(Ok(Some(json))) => ctx.json_parse(json).map(Ok),
+            Settlement::Json(Ok(Some(json))) | Settlement::Command(Ok(json)) => {
+               ctx.json_parse(json).map(Ok)
+            },
             Settlement::Json(Ok(None)) => Ok(Ok(Value::new_null(ctx.clone()))),
             Settlement::Fetch(Err(err)) => Ok(Err(err.to_string())),
-            Settlement::Discord(Err(err)) | Settlement::Text(Err(err)) => Ok(Err(err.to_string())),
+            Settlement::Discord(Err(err))
+            | Settlement::Text(Err(err))
+            | Settlement::Command(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Rows(Err(err)) | Settlement::Json(Err(err)) => Ok(Err(err.to_string())),
          };
          let outcome = value.and_then(|value| {
@@ -73,13 +89,16 @@ pub enum Settlement {
    Int(Result<i32, String>),
    Rows(Result<store::Rows, store::StoreError>),
    Json(Result<Option<String>, store::StoreError>),
+   /// A command's `ok` value as JSON.
+   Command(Result<String, discord::DiscordError>),
 }
 
 /// Runs `work` on its own thread and returns a promise it settles. The
 /// resolvers stay in the registry, since JS values cannot leave the thread
-/// that holds the engine.
+/// that holds the engine, under `owner` so unloading it drops them.
 pub fn in_background<'js>(
    ctx: &Ctx<'js>,
+   owner: &str,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -90,7 +109,7 @@ pub fn in_background<'js>(
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
       .pending
       .borrow_mut()
-      .insert(id, (resolve, reject));
+      .insert(id, (owner.to_owned(), resolve, reject));
    std::thread::spawn(move || {
       let settlement = work();
       if let Some(engine) = crate::engine() {

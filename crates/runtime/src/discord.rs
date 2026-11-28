@@ -28,7 +28,10 @@ use std::{
 
 use crate::{
    fetch::Response,
-   permissions::Permissions,
+   permissions::{
+      Permission,
+      Permissions,
+   },
 };
 
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,6 +61,40 @@ pub enum DiscordError {
    Declined,
    #[error("phoenix has not started")]
    NotStarted,
+   #[error("this client has no command layer, or no account has signed in yet")]
+   NoCommands,
+   #[error("{name} waits on Discord's async runtime, which plugins cannot run yet")]
+   CommandPending { name: String },
+   #[error("{name}: {message}")]
+   Command { name: String, message: String },
+}
+
+/// libdiscord's named command `name` with `args` (a JSON object), through
+/// the client's own command runner. Returns the command's `ok` value as JSON.
+pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
+   #[derive(serde::Deserialize)]
+   #[serde(untagged)]
+   enum Reply {
+      Ok { ok: serde_json::Value },
+      Err { error: String },
+   }
+   let failed = |message: String| {
+      DiscordError::Command {
+         name: name.to_owned(),
+         message,
+      }
+   };
+   let mut request = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(args)
+      .map_err(|err| failed(format!("arguments are not a JSON object: {err}")))?;
+   request.insert("type".to_owned(), name.into());
+   let reply = crate::platform()
+      .ok_or(DiscordError::NotStarted)?
+      .command(name, &serde_json::Value::Object(request).to_string())?;
+   match serde_json::from_str::<Reply>(&reply) {
+      Ok(Reply::Ok { ok }) => Ok(ok.to_string()),
+      Ok(Reply::Err { error }) => Err(failed(error)),
+      Err(_) => Err(failed("the reply has neither ok nor error".to_owned())),
+   }
 }
 
 /// Rust-side filter for `phoenix.discord.onRequest` and `onResponse` so
@@ -107,7 +144,7 @@ struct RequestHook {
 
 impl RequestHook {
    fn matches(&self, method: &str, path: &str) -> bool {
-      self.filter.matches(method, path) && self.permissions.discord(method, path)
+      self.filter.matches(method, path) && self.permissions.allows(Permission::Discord)
    }
 }
 
@@ -148,10 +185,12 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// A request whose response `onResponse` hooks wait for.
 pub struct InFlight {
-   method: String,
-   path:   String,
-   hooks:  Vec<u64>,
-   at:     Instant,
+   method:  String,
+   path:    String,
+   hooks:   Vec<u64>,
+   /// The platform's own change to the body, made before the hooks run.
+   rewrite: Option<fn(Vec<u8>) -> Vec<u8>>,
+   at:      Instant,
 }
 
 /// By the platform's id for the request.
@@ -222,8 +261,27 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          method: method.to_owned(),
          path: path.to_owned(),
          hooks,
+         rewrite: None,
          at: Instant::now(),
       }
+   })
+}
+
+/// Like [`watch_response`], with `rewrite` changing the body before any hook
+/// sees it.
+#[must_use]
+pub fn watch_rewritten(
+   method: &str,
+   url: &str,
+   rewrite: fn(Vec<u8>) -> Vec<u8>,
+) -> Option<InFlight> {
+   let path = api_path(url)?;
+   Some(InFlight {
+      method: method.to_owned(),
+      path: path.to_owned(),
+      hooks: matching_response_hooks(method, path),
+      rewrite: Some(rewrite),
+      at: Instant::now(),
    })
 }
 
@@ -257,6 +315,13 @@ pub fn take_response(id: u64) -> Option<InFlight> {
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
 pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
+   let body = match in_flight.rewrite {
+      Some(rewrite) => rewrite(body),
+      None => body,
+   };
+   if in_flight.hooks.is_empty() {
+      return (status, body);
+   }
    let original = body.clone();
    let (sender, receiver) = mpsc::channel::<(i32, Vec<u8>)>();
    crate::intercept_response(

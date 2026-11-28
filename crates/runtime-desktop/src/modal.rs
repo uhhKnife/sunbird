@@ -8,6 +8,7 @@
 //! overlays.
 
 use std::{
+   collections::HashMap,
    ffi::c_void,
    mem::MaybeUninit,
    ops::{
@@ -79,19 +80,51 @@ use crate::{
 const MAX_HIGHLIGHT_LINES: usize = 600;
 const MONO_FONT: &str = "gg sans mono";
 
-// GitHub-Dark / Discord syntax palette (ARGB -> HSLA via `argb_to_hsla`).
-const COL_PLAIN: u32 = 0xFFE6_EDF3;
-const COL_KEY: u32 = 0xFF79_C0FF;
-const COL_STRING: u32 = 0xFF7E_E787;
-const COL_NUMBER: u32 = 0xFFFF_A657;
-const COL_BOOL: u32 = 0xFFD2_A8FF;
-const COL_NULL: u32 = 0xFFFF_7B72;
-const COL_PUNCT: u32 = 0xFF8B_949E;
-const COL_KEYWORD: u32 = 0xFFFF_7B72;
-const COL_COMMENT: u32 = 0xFF8B_949E;
-const COL_MUTED: u32 = 0xFF94_9BA4;
-const COL_ERROR: u32 = 0xFFFF_7B72;
-const COL_OK: u32 = 0xFF7E_E787;
+// GitHub-Dark and GitHub-Light syntax accent palettes (ARGB -> HSLA).
+struct SyntaxColors {
+   key:     u32,
+   string:  u32,
+   number:  u32,
+   bool_:   u32,
+   null:    u32,
+   punct:   u32,
+   keyword: u32,
+   comment: u32,
+}
+
+const SYNTAX_DARK: SyntaxColors = SyntaxColors {
+   key:     0xFF79_C0FF,
+   string:  0xFF7E_E787,
+   number:  0xFFFF_A657,
+   bool_:   0xFFD2_A8FF,
+   null:    0xFFFF_7B72,
+   punct:   0xFF8B_949E,
+   keyword: 0xFFFF_7B72,
+   comment: 0xFF8B_949E,
+};
+
+const SYNTAX_LIGHT: SyntaxColors = SyntaxColors {
+   key:     0xFF05_50AE,
+   string:  0xFF11_6329,
+   number:  0xFF95_3800,
+   bool_:   0xFF66_39BA,
+   null:    0xFFCF_222E,
+   punct:   0xFF57_606A,
+   keyword: 0xFFCF_222E,
+   comment: 0xFF57_606A,
+};
+
+fn col_muted() -> u32 {
+   crate::mana_theme::color_to_argb(crate::mana_theme::sunbird_palette().text_muted)
+}
+
+fn col_error() -> u32 {
+   crate::mana_theme::color_to_argb(crate::mana_theme::sunbird_palette().danger)
+}
+
+fn col_ok() -> u32 {
+   crate::mana_theme::color_to_argb(crate::mana_theme::sunbird_palette().positive)
+}
 
 // ---------------------------------------------------------------------------
 // Public Modal Specs
@@ -103,6 +136,8 @@ const COL_OK: u32 = 0xFF7E_E787;
 pub struct ModalButton {
    pub label:    String,
    pub danger:   bool,
+   /// Drawn as the page's main action.
+   pub primary:  bool,
    pub on_press: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -123,6 +158,26 @@ pub enum ModalSection {
       monospace: bool,
       highlight: bool,
    },
+   /// A Mana `Switch` row. The page is rebuilt from its spec every frame, so
+   /// `on_toggle` replaces the page with `checked` flipped to show the change.
+   Switch {
+      id:          String,
+      label:       String,
+      description: Option<String>,
+      checked:     bool,
+      on_toggle:   Arc<dyn Fn(bool) + Send + Sync>,
+   },
+   /// A native text box holding `initial` when the page opens, whose text
+   /// goes to `on_change` on a worker thread each time it changes. Its `id`
+   /// keeps the same box across frames.
+   Field {
+      id:          String,
+      label:       String,
+      description: Option<String>,
+      initial:     String,
+      multiline:   bool,
+      on_change:   Arc<dyn Fn(String) + Send + Sync>,
+   },
 }
 
 /// Specification for a native GPUI plugin page (`phoenix.ui.openPage`).
@@ -137,8 +192,6 @@ pub struct PageModalSpec {
 pub struct Choice {
    picked: Mutex<Option<i32>>,
    done:   Condvar,
-   #[cfg(target_os = "macos")]
-   panel_id: OnceLock<u64>,
 }
 
 impl Choice {
@@ -146,8 +199,6 @@ impl Choice {
       Self {
          picked: Mutex::new(None),
          done:   Condvar::new(),
-         #[cfg(target_os = "macos")]
-         panel_id: OnceLock::new(),
       }
    }
 
@@ -183,6 +234,8 @@ struct CodeEditorModal {
    plugin:       String,
    pending_init: Option<String>,
    status:       FieldStatus,
+   /// The page it opened over, which comes back when it closes.
+   under:        Option<(u64, PageModalSpec)>,
 }
 
 #[derive(Clone)]
@@ -196,31 +249,22 @@ impl FieldStatus {
    fn line(&self) -> Option<(&str, u32)> {
       match self {
          Self::Idle => None,
-         Self::Working(msg) => Some((msg, COL_OK)),
-         Self::Failed(msg) => Some((msg, COL_ERROR)),
+         Self::Working(msg) => Some((msg, col_ok())),
+         Self::Failed(msg) => Some((msg, col_error())),
       }
    }
 }
 
-/// What a plugin's text, number or secret setting holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FieldKind {
-   Text,
-   /// Text over several lines, in a `TextArea`.
-   Lines,
-   Number,
-   /// Starts empty rather than showing the stored value.
-   Secret,
-}
-
-/// A plugin setting edited in the one-line field.
+/// A plugin's secret setting, typed into the one-line field. Other settings
+/// are edited in place on the plugin's page, but a secret is never drawn, so
+/// the field starts empty.
 #[derive(Clone)]
 pub struct SettingField {
-   pub plugin:  String,
-   pub key:     String,
-   pub title:   String,
-   pub initial: String,
-   pub kind:    FieldKind,
+   pub plugin: String,
+   pub key:    String,
+   pub title:  String,
+   /// Runs on a worker thread once the value is saved.
+   pub then:   Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// A one-line field a plugin asks for, like `phoenix.ui.addProfileTab`'s
@@ -245,6 +289,8 @@ struct InstallUrlModal {
    target:       FieldTarget,
    pending_init: Option<String>,
    status:       FieldStatus,
+   /// The page it opened over, which comes back when it closes.
+   under:        Option<(u64, PageModalSpec)>,
 }
 
 #[derive(Clone)]
@@ -668,6 +714,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
                None
             },
             status:       ed.status.clone(),
+            under:        None,
          })
       },
       ActiveModal::InstallUrl(inst) => {
@@ -679,6 +726,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
                None
             },
             status:       inst.status.clone(),
+            under:        None,
          })
       },
    }
@@ -777,21 +825,86 @@ fn wrap_scale_fade(
 /// Main-thread-owned GPUI `Entity<FieldState>` handles, lazily created on first
 /// render when `window` and `app` are live.
 struct FieldEntities {
-   url:  Option<RawEntity>,
-   code: Option<RawEntity>,
+   url:    Option<RawEntity>,
+   code:   Option<RawEntity>,
+   search: Option<RawEntity>,
 }
 
 static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
    Mutex::new(FieldEntities {
-      url:  None,
-      code: None,
+      url:    None,
+      code:   None,
+      search: None,
    })
 });
+
+/// A page's text box, with the text last seen in it, and whether it waits to
+/// be filled from its section's `initial`.
+struct PageFieldState {
+   entity: RawEntity,
+   seen:   String,
+   refill: bool,
+}
+
+/// Page text boxes by section id, kept while Discord runs.
+static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Fills every page text box from its section's value again on its next
+/// frame, for a page that opens fresh.
+pub fn refill_page_fields() {
+   for field in PAGE_FIELDS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .values_mut()
+   {
+      field.refill = true;
+   }
+}
+
+/// Which kept field entity a field draws: the modals' one-line and multiline
+/// fields, or the Sunbird page's search box.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldSlot {
+   Url,
+   Code,
+   Search,
+}
+
+/// A text box drawn on a page, and what it holds.
+pub struct PageField {
+   pub element: RawAnyElement,
+   pub text:    String,
+}
+
+/// The Sunbird page's search box, which keeps its text while the page is
+/// closed.
+pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {
+   let tf = FIELD_SYM.get()?;
+   // SAFETY: called from the settings section's render on the GPUI main
+   // thread, with its live `app` and `window`.
+   let ent =
+      unsafe { ensure_field_entity(app, window, FieldSlot::Search, "Search for a plugin...") }?;
+   // SAFETY: as above, and the field's entity is not leased while the section
+   // renders.
+   let text = unsafe { read_field_text(app, &ent) }.unwrap_or_default();
+   // SAFETY: builds a hosted `TextInput` from `&Entity<FieldState>` in a
+   // buffer that fits it, and moves it into an `AnyElement`.
+   let element = unsafe {
+      let mut ti = RawTextInput::zeroed();
+      (tf.text_input_new)(&raw mut ti, &raw const ent);
+      let mut any = MaybeUninit::<RawAnyElement>::uninit();
+      (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
+      any.assume_init()
+   };
+   Some(PageField { element, text })
+}
 
 #[derive(Clone)]
 enum ModalAction {
    Close,
    PageButton(Arc<dyn Fn() + Send + Sync>),
+   Switch(Arc<dyn Fn(bool) + Send + Sync>),
    SaveCode(String),
    CopyCode,
    SubmitInstallUrl,
@@ -827,6 +940,16 @@ static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl {
    extra:         ptr::null(),
 };
 
+static MODAL_SWITCH_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: ptr::null(),
+   size:          size_of::<u64>(),
+   align:         align_of::<u64>(),
+   call_once:     modal_switch_callback as *const c_void,
+   call_mut:      modal_switch_callback as *const c_void,
+   call:          modal_switch_callback as *const c_void,
+   extra:         ptr::null(),
+};
+
 static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: ptr::null(),
    size:          size_of::<u64>(),
@@ -856,6 +979,16 @@ static CARD_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
    call_once:     card_press as *const c_void,
    call_mut:      card_press as *const c_void,
    call:          card_press as *const c_void,
+   extra:         ptr::null(),
+};
+
+static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     swallow_press as *const c_void,
+   call_mut:      swallow_press as *const c_void,
+   call:          swallow_press as *const c_void,
    extra:         ptr::null(),
 };
 
@@ -918,6 +1051,40 @@ unsafe fn card_press(
          PRESS_IN_CARD.store(true, Ordering::Relaxed);
       }
    });
+}
+
+/// Ends a press on the element after its own listeners ran, so what lies
+/// under it never sees the press.
+unsafe fn swallow_press(
+   _data: *const u8,
+   _event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != PHASE_BUBBLE || app.is_null() {
+         return;
+      }
+      let Some(sym) = DISMISS_SYM.get() else {
+         return;
+      };
+      // SAFETY: GPUI passes the live `&Hitbox`, `&Window` and `&mut App`, and
+      // `propagate_event` is a `bool` in `App`, located by `sigs`.
+      unsafe {
+         if (sym.is_hovered)(hitbox, window) {
+            app.add(sym.propagate_event).write(0);
+         }
+      }
+   });
+}
+
+/// Keeps a press on `div` from reaching what is drawn under it. Children
+/// bubble first, so their own listeners still run. Settings closes on a press
+/// on its backdrop, which lies under anything drawn over it.
+pub fn swallow_presses(div: &mut RawDiv) -> bool {
+   on_mouse_down(div, &SWALLOW_PRESS_VTBL)
 }
 
 /// Pushes a zero-sized listener into `div`'s `Interactivity` mouse-down list,
@@ -1033,6 +1200,27 @@ unsafe extern "C" fn modal_close_callback(
    let _ = std::panic::catch_unwind(close_active);
 }
 
+/// A modal `Switch`'s `on_change`, with the Rust ABI of the `Fn::call` slot
+/// it fills, like `gpui::switch_callback`.
+unsafe fn modal_switch_callback(
+   self_ptr: *const u64,
+   checked: u8,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+   if self_ptr.is_null() {
+      return;
+   }
+   let _ = std::panic::catch_unwind(|| {
+      // SAFETY: `self_ptr` points to `RcInner.action_id`.
+      let id = unsafe { *self_ptr };
+      if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(id) {
+         let on = checked != 0;
+         std::thread::spawn(move || on_toggle(on));
+      }
+   });
+}
+
 /// Mana `Button::on_click` invokes `Fn::call(&self, event, window, app)` — 4
 /// arguments, giving us a live `*mut App` for reading native `FieldState`s.
 unsafe extern "C" fn modal_button_callback(
@@ -1058,6 +1246,7 @@ unsafe extern "C" fn modal_button_callback(
          ModalAction::PageButton(cb) => {
             std::thread::spawn(move || cb());
          },
+         ModalAction::Switch(_) => {},
          ModalAction::CopyCode => {
             if let Some(code) = read_code_field(app) {
                match phoenix_ui_desktop::copy(&code) {
@@ -1142,128 +1331,58 @@ unsafe extern "C" fn modal_button_callback(
 // Public API
 // ---------------------------------------------------------------------------
 
-/// macOS draws pages and dialogs as `AppKit` windows
-/// ([`phoenix_ui_desktop::show_panel`]), since Discord's GPUI modal has no
-/// arm64 locators.
-#[cfg(target_os = "macos")]
-mod panel {
-   use std::sync::Arc;
-
-   use phoenix_ui_desktop::{
-      PanelButton,
-      PanelSection,
-      close_panel,
-      show_panel,
-   };
-
-   use super::{
-      Choice,
-      ChoiceOption,
-      ModalSection,
-      PageModalSpec,
-   };
-
-   fn section(section: ModalSection) -> PanelSection {
-      match section {
-         ModalSection::Buttons { title, buttons } => {
-            PanelSection::Buttons {
-               title,
-               buttons: buttons
-                  .into_iter()
-                  .map(|button| {
-                     PanelButton {
-                        label:    button.label,
-                        danger:   button.danger,
-                        on_press: button.on_press,
-                     }
-                  })
-                  .collect(),
-            }
-         },
-         ModalSection::Text { title, text } => PanelSection::Text { title, text },
-         ModalSection::Code {
-            title,
-            text,
-            monospace,
-            ..
-         } => {
-            PanelSection::Code {
-               title,
-               text,
-               monospace,
-            }
-         },
-      }
-   }
-
-   pub fn open(spec: PageModalSpec, on_close: Option<phoenix_ui_desktop::PanelAction>) -> u64 {
-      show_panel(
-         spec.title,
-         spec.sections.into_iter().map(section).collect(),
-         on_close,
-      )
-   }
-
-   /// A dialog whose buttons answer `choice` with their index and close it;
-   /// closing it any other way answers -1.
-   pub fn open_choice(
-      title: String,
-      body: Option<ModalSection>,
-      options: Vec<ChoiceOption>,
-      choice: &Arc<Choice>,
-   ) {
-      let id = Arc::new(std::sync::OnceLock::<u64>::new());
-      let mut sections: Vec<PanelSection> = body.into_iter().map(section).collect();
-      if !options.is_empty() {
-         let buttons = options
-            .into_iter()
-            .enumerate()
-            .map(|(index, option)| {
-               let (choice, id) = (Arc::clone(choice), Arc::clone(&id));
-               PanelButton {
-                  label:    option.label,
-                  danger:   option.danger,
-                  on_press: Arc::new(move || {
-                     choice.pick(i32::try_from(index).unwrap_or(-1));
-                     if let Some(&id) = id.get() {
-                        close_panel(id);
-                     }
-                  }),
-               }
-            })
-            .collect();
-         sections.push(PanelSection::Buttons {
-            title: None,
-            buttons,
-         });
-      }
-      let dismissed = Arc::clone(choice);
-      let panel_id = show_panel(title, sections, Some(Arc::new(move || dismissed.pick(-1))));
-      let _ = id.set(panel_id);
-      let _ = choice.panel_id.set(panel_id);
-   }
-}
+/// `Div::id`'s address, for hooks on the ids Discord gives its own divs.
+pub static DIV_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Opens a native GPUI modal for `phoenix.ui.openPage` and triggers a GPUI
 /// redraw immediately.
 pub fn open_page(spec: PageModalSpec) -> u64 {
-   if cfg!(target_os = "macos") && ORIG_OVERLAY_RENDER.get().is_none() {
-      return open_panel(spec);
-   }
+   open_page_closing(spec, None)
+}
+
+type OnClose = Arc<dyn Fn() + Send + Sync>;
+
+/// What runs when the user closes the page with this id (its Close button or
+/// the scrim), but not when [`close_page`] closes it.
+static ON_CLOSE: Mutex<Option<(u64, OnClose)>> = Mutex::new(None);
+
+/// [`open_page`], running `on_close` on a worker thread when the user closes
+/// it. Only the newest page keeps its `on_close`.
+pub fn open_page_closing(spec: PageModalSpec, on_close: Option<OnClose>) -> u64 {
    resolve_pending_choice();
    let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
+   *ON_CLOSE.lock().unwrap_or_else(PoisonError::into_inner) = on_close.map(|run| (id, run));
    set_active(ActiveModal::Page { id, spec });
    id
 }
 
-#[cfg(target_os = "macos")]
-fn open_panel(spec: PageModalSpec) -> u64 {
-   panel::open(spec, None)
+/// Takes page `id`'s `on_close`, if it still has one.
+fn take_on_close(id: u64) -> Option<OnClose> {
+   let mut slot = ON_CLOSE.lock().unwrap_or_else(PoisonError::into_inner);
+   if slot.as_ref().is_some_and(|(page, _)| *page == id) {
+      slot.take().map(|(_, run)| run)
+   } else {
+      None
+   }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn open_panel(_spec: PageModalSpec) -> u64 {
-   0
+/// Whether [`install`] hooked `Workspace::render_overlays`, which draws every
+/// GPUI modal.
+pub fn hooked() -> bool {
+   ORIG_OVERLAY_RENDER.get().is_some()
+}
+
+/// Set once `Workspace::render_overlays` runs: Discord's window is drawing.
+static WINDOW_SEEN: AtomicBool = AtomicBool::new(false);
+/// Set once a modal was built into a frame.
+static MODAL_RENDERED: AtomicBool = AtomicBool::new(false);
+
+pub fn window_seen() -> bool {
+   WINDOW_SEEN.load(Ordering::Acquire)
+}
+
+pub fn rendered() -> bool {
+   MODAL_RENDERED.load(Ordering::Acquire)
 }
 
 fn set_active(modal: ActiveModal) {
@@ -1283,11 +1402,6 @@ pub fn open_choice(
    options: Vec<ChoiceOption>,
 ) -> Arc<Choice> {
    let choice = Arc::new(Choice::new());
-   #[cfg(target_os = "macos")]
-   if ORIG_OVERLAY_RENDER.get().is_none() {
-      panel::open_choice(title, body, options, &choice);
-      return choice;
-   }
    if ORIG_OVERLAY_RENDER.get().is_none() {
       choice.pick(-1);
       return choice;
@@ -1295,7 +1409,11 @@ pub fn open_choice(
    resolve_pending_choice();
    let under = match active_modal().active.as_ref() {
       Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
-      Some(ActiveModal::Choice { under, .. }) => under.clone(),
+      Some(
+         ActiveModal::Choice { under, .. }
+         | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+         | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+      ) => under.clone(),
       _ => None,
    };
 
@@ -1312,6 +1430,7 @@ pub fn open_choice(
             ModalButton {
                label:    option.label,
                danger:   option.danger,
+               primary:  false,
                on_press: Arc::new(move || {
                   finish_choice(&picked, i32::try_from(index).unwrap_or(-1));
                }),
@@ -1348,10 +1467,6 @@ pub fn ask(
 
 /// Closes `choice`'s dialog if it is still the one on screen.
 pub fn dismiss_choice(choice: &Arc<Choice>) {
-   #[cfg(target_os = "macos")]
-   if let Some(&id) = choice.panel_id.get() {
-      phoenix_ui_desktop::close_panel(id);
-   }
    finish_choice(choice, -1);
 }
 
@@ -1384,7 +1499,15 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
       ActiveModal::Choice {
          under: Some((id, spec)),
          ..
-      } => {
+      }
+      | ActiveModal::InstallUrl(InstallUrlModal {
+         under: Some((id, spec)),
+         ..
+      })
+      | ActiveModal::CodeEditor(CodeEditorModal {
+         under: Some((id, spec)),
+         ..
+      }) => {
          Some(ActiveModal::Page {
             id:   *id,
             spec: spec.clone(),
@@ -1416,11 +1539,6 @@ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
 
 /// Closes an open page modal if its id still matches `id`.
 pub fn close_page(id: u64) {
-   #[cfg(target_os = "macos")]
-   if ORIG_OVERLAY_RENDER.get().is_none() {
-      phoenix_ui_desktop::close_panel(id);
-      return;
-   }
    let mut guard = active_modal();
    if matches!(&guard.active, Some(ActiveModal::Page { id: cur, .. }) if *cur == id)
       && guard.close(Instant::now())
@@ -1433,10 +1551,12 @@ pub fn close_page(id: u64) {
 /// Opens a native GPUI multiline code editor modal for `plugin`.
 pub fn open_code_editor(plugin: String, initial_source: String) {
    resolve_pending_choice();
+   let under = page_shown();
    set_active(ActiveModal::CodeEditor(CodeEditorModal {
       plugin,
       pending_init: Some(initial_source),
       status: FieldStatus::Idle,
+      under,
    }));
 }
 
@@ -1447,17 +1567,28 @@ pub fn open_install_url() {
       target:       FieldTarget::Install,
       pending_init: Some(String::new()),
       status:       FieldStatus::Idle,
+      under:        None,
    }));
 }
 
-/// Opens the one-line field on a plugin's text, number or secret setting.
+/// Opens the one-line field on a plugin's secret setting.
 pub fn open_setting_editor(field: SettingField) {
    resolve_pending_choice();
+   let under = page_shown();
    set_active(ActiveModal::InstallUrl(InstallUrlModal {
-      pending_init: Some(field.initial.clone()),
-      target:       FieldTarget::Setting(field),
-      status:       FieldStatus::Idle,
+      pending_init: Some(String::new()),
+      target: FieldTarget::Setting(field),
+      status: FieldStatus::Idle,
+      under,
    }));
+}
+
+/// The page on screen, which a field opened over it returns to.
+fn page_shown() -> Option<(u64, PageModalSpec)> {
+   match active_modal().active.as_ref() {
+      Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
+      _ => None,
+   }
 }
 
 /// Opens the one-line field for `prompt`, which gets the text when it is
@@ -1468,42 +1599,38 @@ pub fn open_prompt(prompt: Prompt) {
       target:       FieldTarget::Prompt(prompt),
       pending_init: Some(String::new()),
       status:       FieldStatus::Idle,
+      under:        None,
    }));
 }
 
 /// Stores the field's text as `field`'s value and closes the modal, or says
 /// why it can't.
 fn save_setting(app: *mut c_void, field: &SettingField) {
-   let raw = if field.kind == FieldKind::Lines {
-      read_code_field(app)
-   } else {
-      read_url_field(app)
-   };
-   let Some(raw) = raw else {
+   let Some(raw) = read_url_field(app) else {
       set_install_status(FieldStatus::Failed(
          "Could not read the text field".to_owned(),
       ));
       return;
    };
-   let text = raw.trim();
-   let value = if field.kind == FieldKind::Number {
-      match text.parse::<f64>() {
-         Ok(number) if number.is_finite() => phoenix_runtime::Chosen::Number(number),
-         _ => {
-            set_install_status(FieldStatus::Failed("Enter a number".to_owned()));
-            return;
-         },
-      }
-   } else {
-      phoenix_runtime::Chosen::Text(text.to_owned())
-   };
-   phoenix_runtime::set_setting(&field.plugin, &field.key, value);
+   phoenix_runtime::set_setting(
+      &field.plugin,
+      &field.key,
+      phoenix_runtime::Chosen::Text(raw.trim().to_owned()),
+   );
    close_active();
+   if let Some(then) = field.then.clone() {
+      std::thread::spawn(move || then());
+   }
 }
 
 fn close_active() {
    resolve_pending_choice();
    let mut guard = active_modal();
+   if let Some(ActiveModal::Page { id, .. }) = guard.active.as_ref()
+      && let Some(on_close) = take_on_close(*id)
+   {
+      std::thread::spawn(move || on_close());
+   }
    let changed = guard.close(Instant::now());
    drop(guard);
    if changed {
@@ -1539,7 +1666,7 @@ pub fn force_redraw() {
 // Installation (`DllMain` / `crate::prepare`)
 // ---------------------------------------------------------------------------
 
-fn sret_wrap(addr: usize) -> Result<usize, &'static str> {
+pub fn sret_wrap(addr: usize) -> Result<usize, &'static str> {
    if crate::X86_CODE {
       Ok(addr)
    } else {
@@ -1586,7 +1713,9 @@ pub fn install(image: &Image<'static>) {
       return;
    }
    let located = if crate::X86_CODE {
-      desktop::modal(image, div_into_any, &gpui_layout.div)
+      crate::located::get("desktop::modal", || {
+         desktop::modal(image, div_into_any, &gpui_layout.div)
+      })
    } else {
       phoenix_sigs::macos::modal(image, div_into_any, &gpui_layout.div)
    };
@@ -1607,6 +1736,7 @@ pub fn install(image: &Image<'static>) {
       let modal_into_any = sret_wrap(found.modal_into_any)?;
       let modal_child_div = sret_wrap(found.modal_child_div)?;
       let modal_footer_button = sret_wrap(found.modal_footer_button)?;
+      DIV_ID.store(found.div_id, Ordering::Release);
       let div_id = sret_wrap(found.div_id)?;
       // SAFETY: resolved and layout-verified against Discord.
       Ok(unsafe {
@@ -1632,7 +1762,7 @@ pub fn install(image: &Image<'static>) {
    let _ = MODAL_SYM.set(modal_sym);
 
    let tf = if crate::X86_CODE {
-      desktop::text_fields(image)
+      crate::located::get("desktop::text_fields", || desktop::text_fields(image))
    } else {
       phoenix_sigs::macos::text_fields(image)
    };
@@ -1707,7 +1837,6 @@ pub fn install(image: &Image<'static>) {
    let Some(orig) = (unsafe {
       crate::hook_sret::<OverlayRenderFn>(
          image,
-         |pro| pro.frame,
          found.overlay_render,
          overlay_render_detour as *const () as usize,
          "desktop modal: overlay render hook failed",
@@ -1732,7 +1861,7 @@ pub fn install(image: &Image<'static>) {
 /// above it.
 fn install_settings_layer(image: &Image<'static>) {
    let located = if crate::X86_CODE {
-      desktop::settings_layer(image)
+      crate::located::get("desktop::settings_layer", || desktop::settings_layer(image))
    } else {
       phoenix_sigs::macos::settings_layer(image)
    };
@@ -1748,7 +1877,6 @@ fn install_settings_layer(image: &Image<'static>) {
    if let Some(orig) = unsafe {
       crate::hook_sret::<SettingsLayerFn>(
          image,
-         |pro| pro.frame,
          func,
          settings_layer_detour as *const () as usize,
          "desktop modal: Settings layer hook failed",
@@ -1761,7 +1889,9 @@ fn install_settings_layer(image: &Image<'static>) {
 
 fn install_transitions(image: &Image<'static>) {
    let anim = if crate::X86_CODE {
-      desktop::animation_frame(image)
+      crate::located::get("desktop::animation_frame", || {
+         desktop::animation_frame(image)
+      })
    } else {
       phoenix_sigs::macos::animation_frame(image)
    };
@@ -1813,23 +1943,39 @@ fn install_transitions(image: &Image<'static>) {
 unsafe fn ensure_field_entity(
    app: *mut c_void,
    window: *mut c_void,
+   which: FieldSlot,
+   placeholder: &'static str,
+) -> Option<RawEntity> {
+   let multiline = which == FieldSlot::Code;
+   let mut guard = FIELD_ENTITIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+   let slot = match which {
+      FieldSlot::Url => &mut guard.url,
+      FieldSlot::Code => &mut guard.code,
+      FieldSlot::Search => &mut guard.search,
+   };
+   if let Some(ent) = *slot {
+      return Some(ent);
+   }
+   // SAFETY: as this function's.
+   let ent = unsafe { new_field_entity(app, window, multiline, placeholder) }?;
+   *slot = Some(ent);
+   drop(guard);
+   Some(ent)
+}
+
+/// A new single-line or multi-line `Entity<FieldState>` showing
+/// `placeholder` while empty.
+unsafe fn new_field_entity(
+   app: *mut c_void,
+   window: *mut c_void,
    multiline: bool,
    placeholder: &'static str,
 ) -> Option<RawEntity> {
    let tf = FIELD_SYM.get()?;
    if app.is_null() || window.is_null() {
       return None;
-   }
-   let mut guard = FIELD_ENTITIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner);
-   let slot = if multiline {
-      &mut guard.code
-   } else {
-      &mut guard.url
-   };
-   if let Some(ent) = *slot {
-      return Some(ent);
    }
    // SAFETY: invoked on the GPUI main thread inside `WindowRoot::render` with
    // valid `app` and `window` pointers.
@@ -1859,7 +2005,6 @@ unsafe fn ensure_field_entity(
       }
       ent
    };
-   *slot = Some(ent);
    Some(ent)
 }
 
@@ -1984,10 +2129,20 @@ unsafe extern "C" fn overlay_render_detour(
    let Some(orig) = ORIG_OVERLAY_RENDER.get().copied() else {
       return sret;
    };
+   if !cx.is_null() {
+      // SAFETY: `[cx]` is `*mut gpui::App` inside `Context<Workspace>`.
+      let app = unsafe { *(cx.cast::<*mut c_void>()) };
+      // SAFETY: `app` is null or a live `&mut gpui::App` on the UI thread.
+      unsafe { crate::mana_theme::flush_pending(app) };
+   }
    // SAFETY: always render Discord's own overlay stack first.
    let out = unsafe { orig(sret, workspace, arg3, window, cx) };
+   WINDOW_SEEN.store(true, Ordering::Release);
    push_modal(sret, window, cx);
-   if !sret.is_null() && !settings_drawn_recently() {
+   // Banners go here even while Settings is open and draws its own copy over
+   // itself: this one lies right under it, and is already there the moment
+   // Settings closes instead of after `SETTINGS_RECENT_MS`.
+   if !sret.is_null() {
       let _ = std::panic::catch_unwind(|| {
          if let Some(notices) = crate::notices::build() {
             push_overlay(sret, notices);
@@ -2054,6 +2209,7 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
       let app = unsafe { *(cx.cast::<*mut c_void>()) };
       if let Some(scrim) = build_overlay(window, app) {
          push_overlay(sret, scrim);
+         MODAL_RENDERED.store(true, Ordering::Release);
       }
    });
 }
@@ -2092,6 +2248,9 @@ unsafe extern "C" fn settings_layer_detour(
       let notices = crate::notices::build();
       if scrim.is_none() && notices.is_none() {
          return;
+      }
+      if scrim.is_some() {
+         MODAL_RENDERED.store(true, Ordering::Release);
       }
       let Some(mut over) = gpui::raw_div() else {
          return;
@@ -2239,16 +2398,25 @@ fn build_code_box(
    monospace: bool,
    do_highlight: bool,
 ) -> Option<RawDiv> {
+   let pal = crate::mana_theme::sunbird_palette();
+   let plain = crate::mana_theme::color_to_argb(pal.text);
+   let syntax = if pal.bg_code.relative_luminance() > 0.35 {
+      &SYNTAX_LIGHT
+   } else {
+      &SYNTAX_DARK
+   };
    let mut box_div = gpui::v_stack(1.0)?;
    box_div = div_with_id(msym, box_div, box_id);
    gpui::style_div(&mut box_div, |s| {
-      // Dark Discord code-block background + border + horizontal scroll.
-      s.solid_background([0.62, 0.10, 0.08, 1.0]);
+      s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_code, Some(1.0)));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
       s.lengths(&s.at.corner_radii, gpui_px(8.0));
       s.lengths(&s.at.padding, gpui_px(12.0));
       s.length(s.at.size[0], W_FULL);
-      s.hsla(s.at.border_color, [0.62, 0.08, 0.45, 0.25]);
+      s.hsla(
+         s.at.border_color,
+         crate::mana_theme::color_to_hsla(pal.border, Some(0.35)),
+      );
       s.set(s.at.overflow_x, OVERFLOW_SCROLL);
       if monospace {
          set_mono_font(s, 12.5, 18.0);
@@ -2259,7 +2427,7 @@ fn build_code_box(
    for (idx, line) in text.split('\n').enumerate() {
       let line = line.strip_suffix('\r').unwrap_or(line);
       if line.is_empty() {
-         if let Some(sp) = mono_span(" ", COL_PLAIN) {
+         if let Some(sp) = mono_span(" ", plain) {
             box_div = gpui::push_div(box_div, sp);
          }
          continue;
@@ -2275,24 +2443,24 @@ fn build_code_box(
          let spans = if is_json {
             coalesce(highlight::json(line).into_iter().map(|(kind, tok)| {
                let color = match kind {
-                  JsonKind::Key => COL_KEY,
-                  JsonKind::String => COL_STRING,
-                  JsonKind::Number => COL_NUMBER,
-                  JsonKind::Bool => COL_BOOL,
-                  JsonKind::Null => COL_NULL,
-                  JsonKind::Punctuation => COL_PUNCT,
-                  JsonKind::Plain => COL_PLAIN,
+                  JsonKind::Key => syntax.key,
+                  JsonKind::String => syntax.string,
+                  JsonKind::Number => syntax.number,
+                  JsonKind::Bool => syntax.bool_,
+                  JsonKind::Null => syntax.null,
+                  JsonKind::Punctuation => syntax.punct,
+                  JsonKind::Plain => plain,
                };
                (color, tok)
             }))
          } else {
             coalesce(highlight::js(line).into_iter().map(|(kind, tok)| {
                let color = match kind {
-                  Kind::Keyword => COL_KEYWORD,
-                  Kind::String => COL_STRING,
-                  Kind::Number => COL_NUMBER,
-                  Kind::Comment => COL_COMMENT,
-                  Kind::Plain => COL_PLAIN,
+                  Kind::Keyword => syntax.keyword,
+                  Kind::String => syntax.string,
+                  Kind::Number => syntax.number,
+                  Kind::Comment => syntax.comment,
+                  Kind::Plain => plain,
                };
                (color, tok)
             }))
@@ -2304,17 +2472,24 @@ fn build_code_box(
          }
          box_div = gpui::push_div(box_div, row);
       } else if monospace {
-         if let Some(span) = mono_span(line, COL_PLAIN) {
+         if let Some(span) = mono_span(line, plain) {
             box_div = gpui::push_div(box_div, span);
          }
-      } else if let Some(div) = plain_text_div(line, Some(COL_PLAIN), 13.0) {
+      } else if let Some(div) = plain_text_div(line, Some(plain), 13.0) {
          box_div = gpui::push_div(box_div, div);
       }
    }
    Some(box_div)
 }
 
-fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> {
+#[expect(clippy::too_many_lines, reason = "one arm per section kind")]
+fn build_page_body(
+   msym: &ModalSymbols,
+   spec: &PageModalSpec,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> Option<RawDiv> {
+   let muted = col_muted();
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
    for (sec_idx, section) in spec.sections.iter().enumerate() {
@@ -2323,7 +2498,7 @@ fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> 
             let mut block = gpui::v_stack(8.0)?;
             if let Some(t) = title
                && !t.is_empty()
-               && let Some(hdr) = plain_text_div(t, Some(COL_MUTED), 12.0)
+               && let Some(hdr) = plain_text_div(t, Some(muted), 12.0)
             {
                block = gpui::push_div(block, hdr);
             }
@@ -2336,6 +2511,8 @@ fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> 
                   &b.label,
                   if b.danger {
                      BtnVariant::Critical
+                  } else if b.primary {
+                     BtnVariant::Primary
                   } else {
                      BtnVariant::Secondary
                   },
@@ -2350,7 +2527,7 @@ fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> 
             let mut block = gpui::v_stack(6.0)?;
             if let Some(t) = title
                && !t.is_empty()
-               && let Some(hdr) = plain_text_div(t, Some(COL_MUTED), 12.0)
+               && let Some(hdr) = plain_text_div(t, Some(muted), 12.0)
             {
                block = gpui::push_div(block, hdr);
             }
@@ -2370,7 +2547,7 @@ fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> 
             let mut block = gpui::v_stack(6.0)?;
             if let Some(t) = title
                && !t.is_empty()
-               && let Some(hdr) = plain_text_div(t, Some(COL_MUTED), 12.0)
+               && let Some(hdr) = plain_text_div(t, Some(muted), 12.0)
             {
                block = gpui::push_div(block, hdr);
             }
@@ -2385,9 +2562,146 @@ fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> 
             }
             body = gpui::push_div(body, block);
          },
+         ModalSection::Switch {
+            id,
+            label,
+            description,
+            checked,
+            on_toggle,
+         } => {
+            let action = register_modal_action(ModalAction::Switch(Arc::clone(on_toggle)));
+            if let Some(row) = gpui::build_raw_switch(
+               id,
+               label,
+               description.as_deref(),
+               *checked,
+               &raw const MODAL_SWITCH_VTBL,
+               action,
+            ) {
+               body = gpui::push_div(body, row);
+            }
+         },
+         ModalSection::Field {
+            id,
+            label,
+            description,
+            initial,
+            multiline,
+            on_change,
+         } => {
+            let field = PageFieldSpec {
+               id,
+               initial,
+               multiline: *multiline,
+               on_change,
+            };
+            let block = field_block(window, app, label, description.as_deref(), &field)?;
+            body = gpui::push_div(body, block);
+         },
       }
    }
    Some(body)
+}
+
+/// What [`page_field`] draws and reports to.
+struct PageFieldSpec<'a> {
+   id:        &'a str,
+   initial:   &'a str,
+   multiline: bool,
+   on_change: &'a Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// A [`ModalSection::Field`]: its label, description, and text box.
+fn field_block(
+   window: *mut c_void,
+   app: *mut c_void,
+   label: &str,
+   description: Option<&str>,
+   field: &PageFieldSpec<'_>,
+) -> Option<RawDiv> {
+   let mut block = gpui::v_stack(6.0)?;
+   if let Some(hdr) = plain_text_div(label, None, 14.0) {
+      block = gpui::push_div(block, hdr);
+   }
+   if let Some(desc) = description.filter(|desc| !desc.is_empty())
+      && let Some(line) = plain_text_div(desc, Some(col_muted()), 12.0)
+   {
+      block = gpui::push_div(block, line);
+   }
+   // SAFETY: called while the overlay renders on the GPUI main thread, with
+   // that frame's live `window` and `app`.
+   if let Some(mut element) = unsafe { page_field(window, app, field) } {
+      let mut wrap = gpui::raw_div()?;
+      gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      if gpui::push_any(&mut wrap, &mut element) {
+         block = gpui::push_div(block, wrap);
+      }
+   }
+   Some(block)
+}
+
+/// Section `id`'s text box: made and filled with `initial` the first time,
+/// filled again after [`refill_page_fields`], and its text handed to
+/// `on_change` whenever it differs from the last frame's.
+unsafe fn page_field(
+   window: *mut c_void,
+   app: *mut c_void,
+   spec: &PageFieldSpec<'_>,
+) -> Option<RawAnyElement> {
+   let PageFieldSpec {
+      id,
+      initial,
+      multiline,
+      on_change,
+   } = *spec;
+   let tf = FIELD_SYM.get()?;
+   let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+   if !fields.contains_key(id) {
+      // SAFETY: as this function's.
+      let entity = unsafe { new_field_entity(app, window, multiline, "") }?;
+      fields.insert(id.to_owned(), PageFieldState {
+         entity,
+         seen: String::new(),
+         refill: true,
+      });
+   }
+   let field = fields.get_mut(id)?;
+   if field.refill {
+      // SAFETY: `app` is live and the field's entity is not leased mid-render.
+      unsafe { set_field_text(app, &field.entity, initial) };
+      initial.clone_into(&mut field.seen);
+      field.refill = false;
+   }
+   // SAFETY: as above.
+   let text = unsafe { read_field_text(app, &field.entity) }.unwrap_or_default();
+   if text != field.seen {
+      field.seen.clone_from(&text);
+      let on_change = Arc::clone(on_change);
+      std::thread::spawn(move || on_change(text));
+   }
+   let entity = field.entity;
+   drop(fields);
+   // SAFETY: builds a hosted `TextInput`, or a `TextArea` of
+   // [`SETTING_ROWS`] rows, from `&Entity<FieldState>` in a buffer that fits
+   // it, and moves it into an `AnyElement`.
+   let element = unsafe {
+      let mut any = MaybeUninit::<RawAnyElement>::uninit();
+      if multiline {
+         let mut ta = RawTextArea::zeroed();
+         (tf.text_area_new)(&raw mut ta, &raw const entity);
+         if let Some(rows) = tf.layout.text_area_rows {
+            ta.put(rows, [1u8, SETTING_ROWS]);
+            ta.put(rows + 2, [1u8, SETTING_ROWS]);
+         }
+         (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta);
+      } else {
+         let mut ti = RawTextInput::zeroed();
+         (tf.text_input_new)(&raw mut ti, &raw const entity);
+         (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
+      }
+      any.assume_init()
+   };
+   Some(element)
 }
 
 #[expect(
@@ -2421,7 +2735,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       Vec<RawButton>,
    ) = match modal_snapshot {
       Snapshot::Page(spec) => {
-         let body = build_page_body(msym, &spec);
+         let body = build_page_body(msym, &spec, window, app);
          let mut footer = Vec::new();
          if let Some(close_btn) = make_modal_button(
             "sunbird-modal-close",
@@ -2445,7 +2759,12 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             }
             if let Some(tf) = FIELD_SYM.get()
                && let Some(ent) = unsafe {
-                  ensure_field_entity(app, window, true, "// Plugin JavaScript source...")
+                  ensure_field_entity(
+                     app,
+                     window,
+                     FieldSlot::Code,
+                     "// Plugin JavaScript source...",
+                  )
                }
             {
                if let Some(init) = &ed.pending_init {
@@ -2478,7 +2797,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                }
             } else if let Some(msg) = plain_text_div(
                "Native TextArea could not be resolved on this Discord build.",
-               Some(COL_ERROR),
+               Some(col_error()),
                13.5,
             ) {
                *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), msg);
@@ -2521,43 +2840,28 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          )
       },
       Snapshot::InstallUrl(inst) => {
-         let lines =
-            matches!(&inst.target, FieldTarget::Setting(field) if field.kind == FieldKind::Lines);
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
             if let Some(tf) = FIELD_SYM.get()
                && let Some(ent) = unsafe {
-                  ensure_field_entity(app, window, lines, match &inst.target {
+                  ensure_field_entity(app, window, FieldSlot::Url, match &inst.target {
                      FieldTarget::Install => "https://example.com/plugin.js",
-                     FieldTarget::Setting(field) if field.kind == FieldKind::Secret => {
-                        "Leave empty to clear"
-                     },
-                     FieldTarget::Setting(_) | FieldTarget::Prompt(_) => "",
+                     FieldTarget::Setting(_) => "Leave empty to clear",
+                     FieldTarget::Prompt(_) => "",
                   })
                }
             {
                if let Some(init) = &inst.pending_init {
                   unsafe { set_field_text(app, &ent, init) };
                }
-               // SAFETY: constructs hosted `TextInput`, or `TextArea` for a
-               // multiline setting, from `&Entity<FieldState>` in a buffer that
-               // fits it and converts to `AnyElement`.
+               // SAFETY: constructs hosted `TextInput` from `&Entity<FieldState>`
+               // in a buffer that fits it and converts to `AnyElement`.
                let mut ti_any = unsafe {
                   let mut any = MaybeUninit::<RawAnyElement>::uninit();
-                  if lines {
-                     let mut ta = RawTextArea::zeroed();
-                     (tf.text_area_new)(&raw mut ta, &raw const ent);
-                     if let Some(rows) = tf.layout.text_area_rows {
-                        ta.put(rows, [1u8, SETTING_ROWS]);
-                        ta.put(rows + 2, [1u8, SETTING_ROWS]);
-                     }
-                     (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta);
-                  } else {
-                     let mut ti = RawTextInput::zeroed();
-                     (tf.text_input_new)(&raw mut ti, &raw const ent);
-                     (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
-                  }
+                  let mut ti = RawTextInput::zeroed();
+                  (tf.text_input_new)(&raw mut ti, &raw const ent);
+                  (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
                   any.assume_init()
                };
                if let Some(mut wrap) = gpui::v_stack(4.0) {
@@ -2568,7 +2872,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                }
             } else if let Some(msg) = plain_text_div(
                "Native TextInput could not be resolved on this Discord build.",
-               Some(COL_ERROR),
+               Some(col_error()),
                13.5,
             ) {
                *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), msg);

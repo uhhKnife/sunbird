@@ -1,15 +1,13 @@
 const uploadPath = /^\/channels\/\d+\/attachments(?:\?|$)/;
 const messagePath = /^\/channels\/\d+\/messages(?:\?|$)/;
 const editPath = /^\/channels\/\d+\/messages\/\d+(?:\?|$)/;
-const aliasPattern = /^(?:SPOILER_)?file-[a-z0-9]{10}(?:\.(?:tar\.)?[a-z0-9]{1,16})?$/i;
+const aliasPattern = /^file-[a-z0-9]{10}(?:\.(?:tar\.)?[a-z0-9]{1,16})?$/i;
 
 function anonymise(filename: string): string {
-  const spoiler = filename.startsWith("SPOILER_") ? "SPOILER_" : "";
-  const name = filename.slice(spoiler.length);
-  const extension = name.match(/\.(?:tar\.)?[a-z0-9]{1,16}$/i);
+  const extension = filename.match(/\.(?:tar\.)?[a-z0-9]{1,16}$/i);
   const suffix = extension?.index ? extension[0] : "";
   const random = Math.floor(Math.random() * 36 ** 10).toString(36).padStart(10, "0");
-  return `${spoiler}file-${random}${suffix}`;
+  return `file-${random}${suffix}`;
 }
 
 phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels/", pathSuffix: "/attachments" }, (req) => {
@@ -35,10 +33,9 @@ function renameMessageAttachments(req: Phoenix.InterceptedRequest): Phoenix.Requ
     if (typeof attachment?.uploaded_filename !== "string" || typeof attachment.filename !== "string") continue;
 
     // Discord's cloud upload key ends in the filename used to reserve the slot.
-    const uploadName = attachment.uploaded_filename.split("/").pop();
-    if (!uploadName || !aliasPattern.test(uploadName)) continue;
-    const spoiler = attachment.filename.startsWith("SPOILER_") ? "SPOILER_" : "";
-    const name = spoiler + uploadName.replace(/^SPOILER_/, "");
+    // Spoilers ride on `is_spoiler`, which is left as Discord set it.
+    const name = attachment.uploaded_filename.split("/").pop();
+    if (!name || !aliasPattern.test(name)) continue;
     if (attachment.filename === name && attachment.title === undefined) continue;
     attachment.filename = name;
     delete attachment.title;

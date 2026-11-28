@@ -17,6 +17,8 @@
 !.github/workflows/
 !.github/workflows/*.yml
 !.github/dependabot.yml
+!.github/assets/
+!.github/assets/*.svg
 
 !crates/
 !crates/*/
@@ -65,6 +67,7 @@
 !scripts/*.sh
 
 !web/
+!web/discord.json
 !web/tools/
 !web/tools/*.ts
 !web/plugins/

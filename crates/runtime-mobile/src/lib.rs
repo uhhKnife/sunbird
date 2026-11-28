@@ -7,6 +7,7 @@
 mod bridge;
 mod debug;
 mod discord;
+#[cfg(target_os = "android")] mod discord_update;
 #[cfg(target_os = "android")] mod fetch;
 #[cfg(target_os = "ios")] mod foundation;
 mod host;
@@ -58,7 +59,10 @@ use phoenix_runtime::{
       Request,
       Response,
    },
-   permissions::Permissions,
+   permissions::{
+      Permission,
+      Permissions,
+   },
    remote,
    store::{
       Rows,
@@ -117,7 +121,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
 }
 
 /// Phoenix Unlock's green, for update banners.
-const ACCENT: i64 = 0xFF23_A55A;
+pub(crate) const ACCENT: i64 = 0xFF23_A55A;
 
 impl Platform for Mobile {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
@@ -163,7 +167,7 @@ impl Platform for Mobile {
       messages: &Object<'js>,
    ) -> rquickjs::Result<()> {
       js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
-      if permissions.bridge() {
+      if permissions.allows(Permission::Hooks) {
          api.set("bridge", js::bridge::bridge_object(ctx)?)?;
       }
       Ok(())
@@ -250,10 +254,16 @@ impl Platform for Mobile {
                      update.plugins.join(", ")
                   )
                },
-               |version| format!("Build {version}, tap to update in-app"),
+               |version| {
+                  if cfg!(target_os = "ios") {
+                     format!("Build {version}, patch a new IPA on the site")
+                  } else {
+                     format!("Build {version}, tap to update in-app")
+                  }
+               },
             );
             banners::show_banner(
-               "Phoenix Unlock update available".to_owned(),
+               "Sunbird update available".to_owned(),
                Some(body),
                Some("res://ic_mana_puzzle_piece_retry".to_owned()),
                Some(ACCENT),
@@ -277,6 +287,11 @@ impl Platform for Mobile {
    #[cfg(target_os = "android")]
    fn updates_loader(&self) -> bool {
       true
+   }
+
+   #[cfg(target_os = "ios")]
+   fn loader_update_hint(&self) -> &'static str {
+      "patch a new IPA on sunbird.tools and install it over this one"
    }
 
    #[cfg(target_os = "android")]

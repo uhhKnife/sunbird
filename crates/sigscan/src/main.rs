@@ -8,7 +8,8 @@
 //! - `strings <text>`: where `text` sits, the code that loads it, and the
 //!   function around each load.
 //! - `scan <pattern>`: where a byte pattern like `48 8D ?? 05` matches in code.
-//! - `refs <addr>`: the code and pointers that reference `addr`.
+//! - `refs <addr> [end]`: the code and pointers that reference `addr`, or any
+//!   of `addr..end`.
 //! - `check`: runs every locator the runtime uses on this file's platform and
 //!   exits 1 if any misses, so a new Discord build can be vetted before
 //!   shipping against it.
@@ -41,7 +42,10 @@ use phoenix_sigs::{
       BinaryFile,
       Machine,
    },
-   gateway_send::DesktopGatewaySend,
+   gateway_send::{
+      DesktopGatewayRecv,
+      DesktopGatewaySend,
+   },
    http::DesktopHttpTransport,
    index::{
       Index,
@@ -57,8 +61,8 @@ use phoenix_sigs::{
 };
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> [check | strings <text> | refs <addr> | dis <addr> [count] | \
-                     explain <addr> | ops <addr> [count] | source <path suffix>]";
+                     main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
+                     [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -142,7 +146,7 @@ fn main() -> misstep::Result<()> {
       Some("strings") => tools.strings(args.get(2).context(USAGE)?),
       Some("scan") => tools.scan(&args[2..].join(" ")),
       Some("refs") => {
-         tools.refs(addr(2)?);
+         tools.refs(addr(2)?, args.get(3).map(|_| addr(3)).transpose()?);
          Ok(())
       },
       Some("dis") => {
@@ -255,13 +259,21 @@ fn check(
       }
    };
    let at = |addr: usize| format!("{addr:#x}");
-   let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
+   let registry = ix.registry();
    report(
       "gateway registry",
       registry
          .as_ref()
          .map(|registry| format!("{} events", registry.iter().count()))
          .map_err(Clone::clone),
+   );
+   report(
+      "handler ok word",
+      registry
+         .as_ref()
+         .map_err(Clone::clone)
+         .and_then(|registry| registry.ok_word(image, ix.isa))
+         .map(|word| format!("{word:#x}")),
    );
    match machine {
       Machine::X86_64 => {
@@ -272,16 +284,12 @@ fn check(
                desktop::windows_restart_script(image).map(at),
             );
          }
-         let prologues = desktop::Prologues::of(abi);
          let http = DesktopHttpTransport::locate(image);
          report(
             "http transport",
             http.as_ref().map_err(Clone::clone).and_then(|http| {
-               prologues
-                  .frame
-                  .at(image, http.send_fn)
-                  .then(|| format!("{} request {:x?}", at(http.send_fn), http.request))
-                  .ok_or_else(|| "send prologue changed".to_owned())
+               desktop::entry_moved(image, http.send_fn)
+                  .map(|_| format!("{} request {:x?}", at(http.send_fn), http.request))
             }),
          );
          report(
@@ -302,6 +310,17 @@ fn check(
                   gw.start_send_slots.len(),
                   gw.ok_tag
                )
+            }),
+         );
+         report(
+            "gateway receive",
+            DesktopGatewayRecv::locate(image).map(|recv| {
+               recv
+                  .streams
+                  .iter()
+                  .map(|stream| format!("{} ({} slots)", at(stream.poll_next), stream.slots.len()))
+                  .collect::<Vec<_>>()
+                  .join(", ")
             }),
          );
          report(
@@ -406,15 +425,11 @@ fn check(
             desktop::svg_builders(image).map(|svg| format!("{svg:x?}")),
          );
          report("asset loader", desktop::asset_load(image).map(at));
+         report(
+            "icon names",
+            desktop::icon_names(image).map(|names| format!("{} names", names.len())),
+         );
          let row = locate::message::message_row(ix);
-         report(
-            "menu submenu",
-            desktop::submenu_layout(image).map(|layout| format!("{layout:x?}")),
-         );
-         report(
-            "sticker check",
-            desktop::sticker_check(image).map(at),
-         );
          report(
             "message context menu",
             desktop::message_context_menu(image).map(|menu| {
@@ -473,123 +488,8 @@ fn check(
             }),
          );
          report("composer gift", desktop::composer_gift(image).map(at));
-         if abi == x86::Abi::Win64 {
-            report(
-               "ready text",
-               registry
-                  .as_ref()
-                  .map_err(|_| "needs the registry".to_owned())
-                  .and_then(|registry| {
-                     let id = registry.id("READY").ok_or("no READY")?;
-                     desktop::ready_parse(image, registry.entry(id).handler)
-                        .and_then(|parse| desktop::ready_text(image, parse))
-                  })
-                  .map(at),
-            );
-            report(
-               "ready session",
-               registry
-                  .as_ref()
-                  .map_err(|_| "needs the registry".to_owned())
-                  .and_then(|registry| {
-                     let id = registry.id("READY").ok_or("no READY")?;
-                     desktop::ready_parse(image, registry.entry(id).handler)
-                        .and_then(|parse| desktop::ready_session(image, parse))
-                  })
-                  .map(|session| {
-                     format!(
-                        "{} (kind +{:#x} = {}, raw +{:#x})",
-                        at(session.func),
-                        session.kind,
-                        session.raw_kind,
-                        session.raw
-                     )
-                  }),
-            );
-            report(
-               "channel toolbar",
-               desktop::channel_toolbar(image).map(|toolbar| {
-                  format!(
-                     "button {}, append {}, sizes {:#x}/{:#x}, click +{:#x}",
-                     at(toolbar.button_site),
-                     at(toolbar.append_site),
-                     toolbar.button_size,
-                     toolbar.toolbar_size,
-                     toolbar.on_click,
-                  )
-               }),
-            );
-            report(
-               "channel sidebar",
-               desktop::channel_sidebar(image).map(|sidebar| {
-                  format!(
-                     "column {}, publish {}, rail {}, handle {}",
-                     at(sidebar.column_site),
-                     at(sidebar.publish_site),
-                     at(sidebar.rail),
-                     at(sidebar.handle_site),
-                  )
-               }),
-            );
-            report(
-               "scene draw",
-               desktop::scene_draw(image).map(|found| {
-                  format!(
-                     "{} quads +{:#x}, mono +{:#x}, subpixel +{:#x}",
-                     at(found.draw),
-                     found.quads,
-                     found.mono,
-                     found.subpixel
-                  )
-               }),
-            );
-         }
-         let pending = desktop::pending_counts(image);
-         let moved = |func: usize| {
-            desktop::hook_point(image, func).map(|point| {
-               match point {
-                  desktop::HookPoint::Entry(prologue) => {
-                     format!("{} ({} bytes moved)", at(func), prologue.len)
-                  },
-                  desktop::HookPoint::Slots(slots) => {
-                     format!("{} (through slots {slots:x?})", at(func))
-                  },
-               }
-            })
-         };
-         report(
-            "pending counts",
-            pending.as_ref().map_err(Clone::clone).and_then(|found| {
-               let badges = found
-                  .badges
-                  .iter()
-                  .map(|&badge| moved(badge))
-                  .collect::<Found<Vec<String>>>()?;
-               Ok(format!(
-                  "badges {}, friend requests {}",
-                  badges.join(", "),
-                  moved(found.friend_requests)?
-               ))
-            }),
-         );
-         let friend_requests = pending
-            .as_ref()
-            .map(|found| found.friend_requests)
-            .map_err(|_| "needs the pending counts".to_owned());
-         report(
-            "home count",
-            friend_requests
-               .clone()
-               .and_then(|func| desktop::home_count(image, func))
-               .and_then(moved),
-         );
-         report(
-            "home badge",
-            friend_requests
-               .and_then(|func| desktop::home_badge(image, func))
-               .and_then(moved),
-         );
          let json = desktop::message_json(image);
+         let prologues = desktop::Prologues::of(abi);
          report(
             "stream quality",
             desktop::stream_quality(image).and_then(|func| {
@@ -713,6 +613,17 @@ fn check(
                   gw.start_send_slots.len(),
                   gw.ok_tag
                )
+            }),
+         );
+         report(
+            "gateway receive",
+            phoenix_sigs::macos::gateway_recv(image).map(|recv| {
+               recv
+                  .streams
+                  .iter()
+                  .map(|stream| format!("{} ({} slots)", at(stream.poll_next), stream.slots.len()))
+                  .collect::<Vec<_>>()
+                  .join(", ")
             }),
          );
          report(
@@ -1054,15 +965,16 @@ impl Tools<'_> {
       }
    }
 
-   fn refs(&self, target: usize) {
+   fn refs(&self, target: usize, end: Option<usize>) {
+      let end = end.unwrap_or(target + 1);
       if self.arm64 {
-         self.print_arm64_refs(target..target + 1);
+         self.print_arm64_refs(target..end);
          for pointer in self.image.pointers_to(target).into_iter().take(64) {
             println!("   pointer at {}", self.at(pointer));
          }
          return;
       }
-      let code = x86::code_refs(self.image, target..target + 1);
+      let code = x86::code_refs(self.image, target..end);
       let pointers = self.image.pointers_to(target);
       println!(
          "{}: {} code refs, {} pointers",

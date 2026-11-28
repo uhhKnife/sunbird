@@ -10,35 +10,45 @@
 
 mod accessories;
 mod badges;
+mod call_idle;
+mod client_commands;
+mod commands;
 mod composer;
+mod config;
 mod context_menu;
-#[cfg(target_arch = "x86_64")]
 mod counts;
 mod discord;
+mod discord_version;
 mod double_click;
 mod emoji;
 mod fetch;
 mod gateway_send;
 mod gpui;
+mod gpui_font;
 mod gpui_theme;
 mod headers;
+mod health;
 mod icons;
 mod js;
+mod located;
+pub mod mana_theme;
 mod members;
 mod message;
 mod modal;
 mod notices;
+mod onboarding;
 mod os;
 mod ready;
+mod recovery;
 #[cfg(windows)]
 mod restart;
 mod settings;
 mod shortcuts;
 mod sidebar;
+mod spotify;
 mod staff;
 mod sticker;
 mod stream;
-mod theme_css;
 mod toolbar;
 
 use std::{
@@ -55,10 +65,7 @@ use std::{
    time::Duration,
 };
 
-use phoenix_hook::{
-   image::Image,
-   x86::Abi,
-};
+use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Error,
    Notice,
@@ -84,17 +91,7 @@ use phoenix_runtime::{
       StoreError,
    },
 };
-use phoenix_sigs::{
-   desktop::{
-      Prologue,
-      Prologues,
-   },
-   index::{
-      Index,
-      Isa,
-   },
-   registry::GatewayRegistry,
-};
+use phoenix_sigs::registry::GatewayRegistry;
 use rquickjs::{
    Ctx,
    Object,
@@ -129,14 +126,23 @@ struct DialogAnswer {
    index: i32,
 }
 
+/// `GET /health`: what each patch came to, and whether the first-launch
+/// modal's watchdog saw Discord draw.
+#[derive(serde::Serialize)]
+struct HealthReply {
+   patches:        Vec<health::Patch>,
+   window_seen:    bool,
+   modal_rendered: bool,
+}
+
 /// Whether Discord's code is x86-64, which every locator in
 /// `phoenix_sigs::desktop` and `http` decodes. macOS Phoenix is arm64 only, so
 /// there they are never run, an x86 patch can never land in arm64 code, and
 /// what they locate stays off.
 pub(crate) const X86_CODE: bool = cfg!(all(target_arch = "x86_64", not(target_os = "macos")));
 
-/// Hooks `target` with `detour` past the prologue `pick` chooses, and returns
-/// the trampoline as `F`, or logs the error after `what`.
+/// Hooks `target` with `detour` and returns the trampoline as `F`, or logs the
+/// error after `what`.
 ///
 /// # Safety
 ///
@@ -144,15 +150,13 @@ pub(crate) const X86_CODE: bool = cfg!(all(target_arch = "x86_64", not(target_os
 /// is its function pointer type.
 pub(crate) unsafe fn hook<F: Copy>(
    image: &Image<'static>,
-   pick: fn(Prologues) -> Prologue,
    target: usize,
    detour: usize,
    what: &str,
 ) -> Option<F> {
    const { assert!(size_of::<F>() == size_of::<usize>()) };
-   let prologue = pick(Prologues::of(Abi::of(image)));
    // SAFETY: forwarded from the caller.
-   match unsafe { image.hook_entry(target, prologue.pattern, prologue.len, detour) } {
+   match unsafe { image.hook_entry(target, detour) } {
       // SAFETY: the trampoline runs `target`'s displaced instructions, so it
       // has `F`'s ABI.
       Ok(trampoline) => Some(unsafe { std::mem::transmute_copy::<usize, F>(&trampoline) }),
@@ -173,19 +177,17 @@ pub(crate) unsafe fn hook<F: Copy>(
 /// sret ABI, and `F` is its function pointer type.
 pub(crate) unsafe fn hook_sret<F: Copy>(
    image: &Image<'static>,
-   pick: fn(Prologues) -> Prologue,
    target: usize,
    detour: usize,
    what: &str,
 ) -> Option<F> {
    const { assert!(size_of::<F>() == size_of::<usize>()) };
-   let prologue = pick(Prologues::of(Abi::of(image)));
    // SAFETY: forwarded from the caller.
    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-   let hooked = unsafe { image.hook_sret_entry(target, prologue.pattern, prologue.len, detour) };
+   let hooked = unsafe { image.hook_sret_entry(target, detour) };
    // SAFETY: forwarded from the caller.
    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-   let hooked = unsafe { image.hook_entry(target, prologue.pattern, prologue.len, detour) };
+   let hooked = unsafe { image.hook_entry(target, detour) };
    let orig = match hooked {
       Ok(orig) => orig,
       Err(err) => {
@@ -200,60 +202,112 @@ pub(crate) unsafe fn hook_sret<F: Copy>(
 /// The target and its swapped gateway registry, once [`prepare`] hooked them.
 static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mutex::new(None);
 
-/// Hooks Discord from `DllMain` on Windows or the constructor on Linux and
+/// Hooks Discord from an APC queued by `DllMain` on Windows (outside the
+/// loader lock, since indexing joins threads) or the constructor on Linux and
 /// macOS, before its own code runs.
 ///
 /// Desktop Phoenix settles on the access gate in its first frames and stops
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
-pub fn prepare() -> Result<(), Error> {
+pub fn prepare(home: &Path) -> Result<(), Error> {
+   use health::{
+      critical,
+      feature,
+      require,
+   };
+
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
-   let ix = Index::new(&image, Isa::HOST);
-   open_access_gate(&image, &ix);
+   located::load(&image, home);
+   let ix = located::LazyIndex::new(&image);
+   critical("access_gate", open_access_gate(&image, &ix));
+   open_gate_extras(&image);
    settings::install(&image, &ix);
+   critical(
+      "gpui",
+      require(gpui::located(), "GPUI builders did not decode"),
+   );
+   critical(
+      "settings",
+      require(
+         settings::hooked(),
+         "the User Settings section render is not hooked",
+      ),
+   );
    #[cfg(windows)]
-   restart::install(&image);
-   staff::prepare(&ix);
+   feature("restart", || restart::install(&image));
+   feature("staff", || staff::prepare(&ix));
    modal::install(&image);
-   context_menu::install(&image);
+   let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
+   health::record("notices", health::Kind::Feature, modal.clone());
+   critical("modal", modal);
+   feature("context_menu", || context_menu::install(&image, &ix));
+   feature("double_click", || double_click::pane::install(&ix));
+   feature("client_commands", || client_commands::install(&image, &ix));
    // Before accessories hooks `MessageRow::render`, whose prologue the header
    // locators check.
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
-   accessories::install(&image, &ix);
-   members::install(&image);
+   feature("accessories", || accessories::install(&image, &ix));
+   feature("members", || members::install(&image));
    if let Some(header) = header {
-      headers::install(&image, header);
-      message::install(&image);
-      #[cfg(target_arch = "x86_64")]
-      counts::install(&image);
+      feature("headers", || headers::install(&image, header));
+      feature("message", || message::install(&image));
    } else {
       #[cfg(target_os = "macos")]
-      headers::arm64::install(&image);
+      feature("headers", || headers::arm64::install(&image));
    }
-   icons::install(&image);
-   composer::install(&image);
-   sidebar::install(&image);
-   toolbar::install(&image);
-   badges::install(&image, &ix);
-   emoji::install(&image, &ix);
-   sticker::install(&image);
-   stream::install(&image);
-   #[cfg(windows)]
-   gpui_theme::install(&image);
-   <os::Os as os::DesktopOs>::install(&image);
-   let registry = phoenix_runtime::hook(&image);
+   feature("counts", || counts::install(&image, &ix));
+   feature("icons", || icons::install(&image));
+   feature("composer", || composer::install(&image));
+   feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   feature("spotify", || spotify::install(&ix));
+   feature("sidebar", || sidebar::install(&image, &ix));
+   feature("toolbar", || toolbar::install(&image, &ix));
+   feature("badges", || badges::install(&image, &ix));
+   feature("emoji", || emoji::install(&image, &ix));
+   feature("sticker", || sticker::install(&image, &ix));
+   feature("stream", || stream::install(&image));
+   feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
+   feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
+   feature("gpui_font", || gpui_font::install(&image, &ix));
+   feature("mana_theme", || mana_theme::install(&image, &ix));
+   feature("gpui_theme", || gpui_theme::install(&image, &ix));
+   feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
+   #[cfg(target_os = "linux")]
+   feature("shortcuts", shortcuts::linux::install);
+   let walked = located::get("registry::gateway", || {
+      GatewayRegistry::locate(&image)
+         .map(|walked| walked.entries().to_vec())
+         .map_err(|err| err.to_string())
+   });
+   let registry = walked.map_or_else(
+      // Walked again for the runtime's own error.
+      |_| phoenix_runtime::hook(&image),
+      |entries| phoenix_runtime::hook_walked(&image, GatewayRegistry::from_entries(entries)),
+   );
+   critical(
+      "gateway",
+      registry.as_ref().map(|_| ()).map_err(ToString::to_string),
+   );
    if registry.is_ok() {
       #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-      route_direct_calls(&image);
+      feature("direct_calls", || route_direct_calls(&image));
       discord::install(&image);
-      gateway_send::install(&image);
-      accessories::install_optimistic_delete(&image, &ix);
-      ready::install(&image);
+      critical(
+         "discord",
+         require(discord::hooked(), "the HTTP transport is not hooked"),
+      );
+      feature("gateway_send", || gateway_send::install(&image));
+      feature("optimistic_delete", || {
+         accessories::install_optimistic_delete(&image, &ix);
+      });
+      feature("ready", || ready::install(&image, &ix));
    }
    #[cfg(target_os = "macos")]
-   message::writer::install(&image);
+   feature("message_writer", || message::writer::install(&image));
+   health::log_summary();
+   located::save();
    // The indexes are tens of MB and nothing reads them after startup.
    drop(ix);
    phoenix_sigs::desktop::release_call_index();
@@ -266,7 +320,8 @@ pub fn prepare() -> Result<(), Error> {
 pub fn open_gate_only() -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
-   open_access_gate(&image, &Index::new(&image, Isa::HOST));
+   let _ = open_access_gate(&image, &located::LazyIndex::new(&image));
+   open_gate_extras(&image);
    #[cfg(windows)]
    restart::install(&image);
    Ok(())
@@ -274,7 +329,8 @@ pub fn open_gate_only() -> Result<(), Error> {
 
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
-   #[cfg(target_os = "macos")]
+   mana_theme::load_persisted(&home);
+   // `recovery` stages plugins for the loader it installs on every OS.
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
    let prepared = PREPARED
       .lock()
@@ -283,11 +339,19 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    if let Some((image, registry)) = prepared {
       return phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled);
    }
-   let image = phoenix_runtime::target()?;
-   let registry = phoenix_runtime::hook(&image)?;
-   discord::install(&image);
-   gateway_send::install(&image);
-   phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
+   let started = (|| {
+      let image = phoenix_runtime::target()?;
+      let registry = phoenix_runtime::hook(&image)?;
+      discord::install(&image);
+      gateway_send::install(&image);
+      phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
+   })();
+   // Without a runtime `started` never runs, so the offer to update is made
+   // here.
+   if started.is_err() && !health::snapshot().critical_failures().is_empty() {
+      recovery::start();
+   }
+   started
 }
 
 /// Desktop Phoenix shows "This app isn't available for your account" from
@@ -297,33 +361,44 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
 /// its small caller is `signed_in && access(..) != 2`. This makes it return 2.
 /// Discord settles on the gate within its first frames, so the loader calls
 /// this from `DllMain` or the constructor, before Discord's own code.
-fn open_access_gate(image: &Image<'static>, ix: &Index<'_>) {
+fn open_access_gate(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+) -> Result<(), String> {
    /// `mov al, 2; ret`
    const ALLOWED: [u8; 3] = [0xB0, 0x02, 0xC3];
 
    let allowed = if X86_CODE {
       &ALLOWED[..]
    } else {
-      close_enforced(image);
-      keep_pages_over_frame(image);
       &phoenix_sigs::macos::NO_GATE[..]
    };
-   let found = phoenix_sigs::locate::access_gate(ix).map(|access| (access.start, allowed));
-   let (access, allowed) = match found {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("access gate: {err}, leaving it");
-         return;
-      },
-   };
+   let access = crate::located::get("locate::access_gate", || {
+      phoenix_sigs::locate::access_gate(ix).map(|func| func.start)
+   })
+   .inspect_err(|err| log::warn!("access gate: {err}, leaving it"))?;
    // SAFETY: Discord's own code, written from `DllMain` or the constructor
    // before it runs.
    match unsafe { image.write_code(access, allowed) } {
-      Ok(()) => log::info!("access gate: open"),
-      Err(err) => log::error!("access gate: {err}"),
+      Ok(()) => {
+         log::info!("access gate: open");
+         Ok(())
+      },
+      Err(err) => {
+         log::error!("access gate: {err}");
+         Err(err.to_string())
+      },
    }
+}
+
+/// What opens beside the gate: message alerts a gated client drops, and on
+/// macOS the webview stacking hCaptcha needs.
+fn open_gate_extras(image: &Image<'static>) {
    if X86_CODE {
-      open_notification_gate(image);
+      health::feature("notification_gate", || open_notification_gate(image));
+   } else {
+      health::feature("notification_gate", || close_enforced(image));
+      health::feature("webview_pages", || keep_pages_over_frame(image));
    }
 }
 
@@ -394,7 +469,9 @@ fn open_notification_gate(image: &Image<'static>) {
       phoenix_hook::x86::Abi::SysV => &[0x31, 0xC0, 0xC3],
       phoenix_hook::x86::Abi::Win64 => &[0x31, 0xC0, 0x90],
    };
-   let gate = match phoenix_sigs::desktop::notification_gate(image) {
+   let gate = match crate::located::get("desktop::notification_gate", || {
+      phoenix_sigs::desktop::notification_gate(image)
+   }) {
       Ok(gate) => gate,
       Err(err) => {
          log::warn!("notification gate: {err}, leaving it");
@@ -430,6 +507,25 @@ impl Platform for Desktop {
 
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
       discord::authorize(request)
+   }
+
+   fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
+      client_commands::run(request).map_err(|err| {
+         match err {
+            client_commands::Error::Unavailable => DiscordError::NoCommands,
+            client_commands::Error::Pending => {
+               DiscordError::CommandPending {
+                  name: name.to_owned(),
+               }
+            },
+            client_commands::Error::Reply => {
+               DiscordError::Command {
+                  name:    name.to_owned(),
+                  message: "the reply is not UTF-8".to_owned(),
+               }
+            },
+         }
+      })
    }
 
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -490,7 +586,19 @@ impl Platform for Desktop {
          phoenix_ui_desktop::DEVTOOLS_SHORTCUT
       );
       phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
-      phoenix_runtime::update::check();
+      std::thread::spawn(discord_version::check);
+      let config = config::load();
+      if config.auto_update {
+         std::thread::spawn(|| {
+            phoenix_runtime::update::check_and_notify();
+            recovery::refresh_launcher();
+         });
+      }
+      if !health::snapshot().critical_failures().is_empty() {
+         recovery::start();
+      } else if !config.onboarded {
+         onboarding::start();
+      }
    }
 
    fn refresh(&self) {
@@ -563,12 +671,234 @@ impl Platform for Desktop {
          },
          ("POST", "/ui/choose") => Some(dialog(&request.body, false)),
          ("POST", "/ui/sheet") => Some(dialog(&request.body, true)),
+         ("GET", "/health") => {
+            Some(remote::ok_json(&HealthReply {
+               patches:        health::snapshot().patches,
+               window_seen:    modal::window_seen(),
+               modal_rendered: modal::rendered(),
+            }))
+         },
+         // A libdiscord command (`{"type": name, ...args}`) and its JSON reply,
+         // for developing plugins. Like `/eval`, it acts as the account.
+         ("POST", "/commands") => Some(command_route(&request.body)),
+         ("GET", "/themes/tokens") => {
+            let names = remote::query_param(&request.query, "names").and_then(|raw| {
+               let list: Vec<String> = raw
+                  .split(',')
+                  .map(|part| part.trim().to_owned())
+                  .filter(|part| !part.is_empty())
+                  .collect();
+               (!list.is_empty()).then_some(list)
+            });
+            Some(remote::ok_json(&mana_theme::debug_tokens(names.as_deref())))
+         },
+         ("POST", "/themes/reload") => {
+            #[derive(serde::Serialize)]
+            struct ReloadReply {
+               reloaded: bool,
+               active:   bool,
+            }
+            if mana_theme::is_supported() {
+               match mana_theme::reload_active() {
+                  Ok(reloaded) => {
+                     Some(remote::ok_json(&ReloadReply {
+                        reloaded: reloaded.is_some(),
+                        active:   reloaded.unwrap_or(false),
+                     }))
+                  },
+                  Err(err) => Some(remote::err("400 Bad Request", &err)),
+               }
+            } else {
+               Some(remote::err(
+                  "503 Service Unavailable",
+                  "themes are not supported on this build",
+               ))
+            }
+         },
+         ("GET", "/themes/quick-css") => {
+            #[derive(serde::Serialize)]
+            struct QuickCssReply {
+               quick_css: String,
+            }
+            Some(remote::ok_json(&QuickCssReply {
+               quick_css: mana_theme::quick_css(),
+            }))
+         },
+         ("POST", "/themes/quick-css") => {
+            #[derive(serde::Deserialize)]
+            struct QuickCssBody {
+               css: String,
+            }
+            #[derive(serde::Serialize)]
+            struct QuickCssSaved {
+               saved: bool,
+            }
+            if !mana_theme::is_supported() {
+               return Some(remote::err(
+                  "503 Service Unavailable",
+                  "themes are not supported on this build",
+               ));
+            }
+            let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(&request.body) else {
+               return Some(remote::err(
+                  "400 Bad Request",
+                  "expected JSON body {\"css\": \"...\"}",
+               ));
+            };
+            match mana_theme::set_quick_css(&parsed.css) {
+               Ok(()) => Some(remote::ok_json(&QuickCssSaved { saved: true })),
+               Err(err) => Some(remote::err("409 Conflict", &err)),
+            }
+         },
+         #[cfg(all(target_os = "macos", debug_assertions))]
+         ("GET", "/ui/screen") => Some(screen()),
+         #[cfg(all(target_os = "macos", debug_assertions))]
+         ("POST", "/ui/input") => Some(input(&request.body)),
          _ => None,
       }
    }
 
    fn routes(&self) -> &'static str {
-      ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}"
+      if cfg!(all(target_os = "macos", debug_assertions)) {
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
+          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
+          /ui/screen, POST /ui/input"
+      } else {
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
+          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+      }
+   }
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn screen() -> remote::Reply {
+   phoenix_ui_desktop::input::screenshot().map_or_else(
+      || remote::err("503 Service Unavailable", "no window to capture"),
+      |png| ("200 OK", "image/png", png),
+   )
+}
+
+/// One input for `POST /ui/input`, in points from the window's top left.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Input {
+   Click {
+      x:     f64,
+      y:     f64,
+      #[serde(default)]
+      count: u8,
+      #[serde(default)]
+      right: bool,
+   },
+   Scroll {
+      x:  f64,
+      y:  f64,
+      #[serde(default)]
+      dx: i32,
+      dy: i32,
+   },
+   Text {
+      text: String,
+   },
+   Key {
+      key:  KeyName,
+      #[serde(default)]
+      mods: Vec<Modifier>,
+   },
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Modifier {
+   Shift,
+   Control,
+   Option,
+   Command,
+}
+
+/// A named key, or one character like `"k"`.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum KeyName {
+   Named(NamedKey),
+   Char(char),
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NamedKey {
+   Return,
+   Tab,
+   Escape,
+   Backspace,
+   Delete,
+   Left,
+   Right,
+   Down,
+   Up,
+   Home,
+   End,
+   PageUp,
+   PageDown,
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn input(body: &[u8]) -> remote::Reply {
+   use phoenix_ui_desktop::input::{
+      Key,
+      modifier,
+   };
+   let Ok(input) = serde_json::from_slice::<Input>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected a click, scroll, text or key input",
+      );
+   };
+   let done = match input {
+      Input::Click { x, y, count, right } => phoenix_ui_desktop::input::click(x, y, count, right),
+      Input::Scroll { x, y, dx, dy } => phoenix_ui_desktop::input::scroll(x, y, dx, dy),
+      Input::Text { text } => phoenix_ui_desktop::input::type_text(&text),
+      Input::Key { key, mods } => {
+         let key = match key {
+            KeyName::Char(char) => Key::Char(char),
+            KeyName::Named(named) => {
+               match named {
+                  NamedKey::Return => Key::Return,
+                  NamedKey::Tab => Key::Tab,
+                  NamedKey::Escape => Key::Escape,
+                  NamedKey::Backspace => Key::Backspace,
+                  NamedKey::Delete => Key::Delete,
+                  NamedKey::Left => Key::Left,
+                  NamedKey::Right => Key::Right,
+                  NamedKey::Down => Key::Down,
+                  NamedKey::Up => Key::Up,
+                  NamedKey::Home => Key::Home,
+                  NamedKey::End => Key::End,
+                  NamedKey::PageUp => Key::PageUp,
+                  NamedKey::PageDown => Key::PageDown,
+               }
+            },
+         };
+         let flags = mods.into_iter().fold(0, |flags, held| {
+            flags
+               | match held {
+                  Modifier::Shift => modifier::SHIFT,
+                  Modifier::Control => modifier::CONTROL,
+                  Modifier::Option => modifier::OPTION,
+                  Modifier::Command => modifier::COMMAND,
+               }
+         });
+         phoenix_ui_desktop::input::press(key, flags)
+      },
+   };
+   if done {
+      remote::ok_json(&Done::Started)
+   } else {
+      remote::err("503 Service Unavailable", "no window to send input to")
    }
 }
 
@@ -661,38 +991,8 @@ fn update_macos_loader(
 ) -> Result<String, String> {
    use phoenix_runtime::update;
 
-   const ASSET: &str = "libphoenix-macos-arm64.dylib";
-
-   let dest = macos_loader_path().ok_or("could not locate loaded libphoenix.dylib")?;
-   let dir = dest
-      .parent()
-      .ok_or("loaded dylib has no parent directory")?;
-
    slot.step(format!("Downloading Sunbird {version}..."));
-   let url = format!("{}plugins/{ASSET}", update::ASSETS);
-   let bytes = phoenix_runtime::fetch::get(&url).map_err(|err| err.to_string())?;
-   if !bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE]) {
-      return Err("downloaded dylib is not a 64-bit Mach-O binary".to_owned());
-   }
-   update::verify_loader(ASSET, version, &bytes, update)?;
-
-   let tmp = dir.join(format!("libphoenix.dylib.next.{}", std::process::id()));
-   std::fs::write(&tmp, &bytes).map_err(|err| format!("write temp dylib: {err}"))?;
-   let signed = std::process::Command::new("/usr/bin/codesign")
-      .args(["--force", "--sign", "-"])
-      .arg(&tmp)
-      .status()
-      .is_ok_and(|s| s.success());
-   if !signed {
-      let _ = std::fs::remove_file(&tmp);
-      return Err("codesign failed".to_owned());
-   }
-   if let Err(err) = std::fs::rename(&tmp, &dest) {
-      let _ = std::fs::remove_file(&tmp);
-      return Err(format!("swap dylib: {err}"));
-   }
-   let _ = std::fs::write(dir.join("version"), format!("{version}\n"));
-
+   recovery::install_loader(version, update)?;
    let failed_plugins = update::stage_plugins(version, update);
    Ok(if failed_plugins.is_empty() {
       format!("Updated to Sunbird {version}. Restart Sunbird to apply.")
@@ -704,4 +1004,17 @@ fn update_macos_loader(
          failed_plugins.join("; ")
       )
    })
+}
+
+/// Runs the JSON command in `body` for the debug shell's `POST /commands`.
+fn command_route(body: &[u8]) -> remote::Reply {
+   match client_commands::run(&String::from_utf8_lossy(body)) {
+      Ok(reply) => {
+         serde_json::from_str::<serde_json::Value>(&reply).map_or_else(
+            |_| remote::err("502 Bad Gateway", "the command answered with invalid JSON"),
+            |reply| remote::ok_json(&reply),
+         )
+      },
+      Err(err) => remote::err("409 Conflict", &format!("{err:?}")),
+   }
 }

@@ -1523,6 +1523,13 @@ declare namespace Phoenix {
       priority?: number;
       render(ctx: { userId: string }): Rendered;
     }): Remover;
+    /// Text or icons before a channel's name in the channel list. Desktop Phoenix on Windows
+    /// only; absent elsewhere. It runs once per channel, and the result is kept until
+    /// `update(channelId)`.
+    addChannelDecoration?(options: {
+      priority?: number;
+      render(ctx: { channelId: string }): Rendered;
+    }): Remover;
     /// Icons right after the author's name in message headers. Absent on runtimes from before it.
     /// Only `icons` are drawn. Like `addMemberDecoration`, it runs once per author and the result
     /// is kept until `update(userId)`.

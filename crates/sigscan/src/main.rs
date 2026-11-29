@@ -421,6 +421,19 @@ fn check(
             }),
          );
          report(
+            "channel row",
+            desktop::channel_row(image).map(|row| {
+               format!(
+                  "{} (label call {}, channel [{frame}+{:#x}], label +{:#x})",
+                  at(row.func),
+                  at(row.site),
+                  row.channel,
+                  row.label,
+                  frame = row.frame
+               )
+            }),
+         );
+         report(
             "svg builders",
             desktop::svg_builders(image).map(|svg| format!("{svg:x?}")),
          );

@@ -1634,6 +1634,36 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
    true
 }
 
+/// Replaces the `AnyElement` at `slot` with a row of `pieces` followed by it,
+/// `gap` pixels apart.
+pub fn prepend_pieces(slot: *mut RawAnyElement, pieces: &[Piece], gap: f32) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   if slot.is_null() || sym.div_push_any.is_none() || sym.str_into_any.is_none() {
+      return false;
+   }
+   let b = Builder { sym };
+   let mut row = b.h_row(gap, false);
+   let mut lead = MaybeUninit::<RawAnyElement>::uninit();
+   b.write_any(inline_row(&b, pieces, 13.0), lead.as_mut_ptr());
+   // SAFETY: `write_any` initialized `lead`.
+   let mut lead = unsafe { lead.assume_init() };
+   if !b.push_any(&mut row, &mut lead) {
+      return false;
+   }
+   // SAFETY: takes the element out of `slot`, which is written back before
+   // returning whatever happens.
+   let mut original = unsafe { ptr::read(slot) };
+   if !b.push_any(&mut row, &mut original) {
+      // SAFETY: puts the untouched element back.
+      unsafe { ptr::write(slot, original) };
+      return false;
+   }
+   b.write_any(row, slot);
+   true
+}
+
 // ---------------------------------------------------------------------------
 // Sunbird Categorized Native GPUI Settings Page
 // ---------------------------------------------------------------------------

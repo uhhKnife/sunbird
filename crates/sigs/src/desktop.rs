@@ -4257,3 +4257,120 @@ mod tests {
       assert_eq!(slot_of("[rsp+rax]", "rsp"), None);
    }
 }
+
+/// The channel row's element id, keyed by its channel.
+const CHANNEL_ROW_ID: &[u8] = b"sidebar-channel";
+/// The id of the channel name's element in the row.
+const CHANNEL_NAME_ID: &[u8] = b"ch-name";
+/// mana-html's list item, whose label setter the row hands the name to.
+const LIST_ITEM_SOURCE: &[u8] = b"list_item.rs";
+/// Label setters are a few dozen instructions.
+const MAX_LABEL_SETTER: usize = 0x100;
+
+/// The channel list's row renderer, and where the channel's name joins it.
+///
+/// The row builds the name element with an id of its own (`ch-name`, keyed by
+/// the channel id it reads from a frame slot) and hands it to mana-html's
+/// `ListItem` label setter, `(sret, item, &name) -> ListItem`, which converts
+/// it into the `AnyElement` kept in one of the item's slots.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChannelRow {
+   pub func:    usize,
+   /// The call setting the name as the list item's label.
+   pub site:    usize,
+   /// What the island hands the detour, which the slot is read from.
+   pub frame:   Frame,
+   /// `[frame+channel]` is the row's channel id.
+   pub channel: usize,
+   /// The label's `AnyElement` in the list item the setter returns.
+   pub label:   usize,
+}
+
+/// The file a `core::panic::Location` at `addr` names.
+fn location_file<'a>(image: &'a Image<'_>, addr: usize) -> Option<&'a [u8]> {
+   let words = image.read(addr, 16)?;
+   let ptr = usize::try_from(u64::from_le_bytes(words[..8].try_into().ok()?)).ok()?;
+   let len = usize::try_from(u64::from_le_bytes(words[8..].try_into().ok()?)).ok()?;
+   (len < 0x200).then(|| image.read(ptr, len)).flatten()
+}
+
+/// The label slot `setter` stores the converted element in, when it is a
+/// `ListItem` label setter: a short function naming `list_item.rs` in its
+/// panic location that stores into `[item+slot]` (`lea rcx,[rax+slot]`).
+fn list_item_label(image: &Image<'_>, setter: usize) -> Option<usize> {
+   let code = function_code(image, setter, "list item setter").ok()?;
+   if code.len() > MAX_LABEL_SETTER {
+      return None;
+   }
+   let lines = phoenix_hook::x86::disasm(code, setter, usize::MAX);
+   let named = lines.iter().any(|line| {
+      line
+         .target
+         .and_then(|target| location_file(image, target))
+         .is_some_and(|file| file.ends_with(LIST_ITEM_SOURCE))
+   });
+   if !named {
+      return None;
+   }
+   lines.iter().find_map(|line| {
+      let slot = line.text.strip_prefix("lea rcx,[rax+")?.strip_suffix("h]")?;
+      usize::from_str_radix(slot, 16).ok()
+   })
+}
+
+/// The channel row: the function loading `sidebar-channel`, the frame slot
+/// the name's id is keyed by, and the first `ListItem` label setter called
+/// after the name is built.
+///
+/// ```text
+/// mov rcx,[rbp+channel]
+/// mov byte ptr [rax+10h],18h
+/// lea rdx,["ch-name"]
+/// mov [rax+18h],rdx
+/// mov qword ptr [rax+20h],7
+/// mov [rax+8],rcx
+/// ```
+pub fn channel_row(image: &Image<'_>) -> Found<ChannelRow> {
+   const ID_WINDOW: usize = 8;
+   const SETTER_WINDOW: usize = 400;
+   let abi = Abi::of(image);
+   if abi != Abi::Win64 {
+      return Err("channel row locator requires Win64".to_owned());
+   }
+   let frame = Frame::of(abi);
+   let base = frame.base();
+   let func = loader_of(image, "channel row", CHANNEL_ROW_ID)?;
+   let lines = phoenix_hook::x86::disasm(
+      function_code(image, func, "channel row")?,
+      func,
+      usize::MAX,
+   );
+   let names = image.find_bytes(CHANNEL_NAME_ID);
+   let name_load = lines
+      .iter()
+      .position(|line| line.target.is_some_and(|target| names.contains(&target)))
+      .ok_or("channel name id not loaded")?;
+   let stored = lines[name_load..lines.len().min(name_load + ID_WINDOW)]
+      .iter()
+      .find_map(|line| line.text.strip_prefix("mov [rax+8],"))
+      .ok_or("channel name id is not keyed")?;
+   let load = format!("mov {stored},");
+   let channel = lines[name_load.saturating_sub(ID_WINDOW)..name_load]
+      .iter()
+      .rev()
+      .find_map(|line| slot_of(line.text.strip_prefix(&load)?, &base))
+      .ok_or("channel id slot not decoded")?;
+   let (call, label) = (name_load + 1..lines.len().min(name_load + SETTER_WINDOW))
+      .find_map(|at| Some((at, list_item_label(image, callee(image, &lines[at])?)?)))
+      .ok_or("channel name label setter not found")?;
+   if !hookable(image, &lines[call]) {
+      return Err("channel name label call cannot be hooked".to_owned());
+   }
+   Ok(ChannelRow {
+      func,
+      site: lines[call].addr,
+      frame,
+      channel,
+      label,
+   })
+}

@@ -327,6 +327,7 @@ const fn api_name(place: Place) -> &'static str {
    match place {
       Place::Members => "addMemberDecoration",
       Place::Headers => "addMessageHeaderDecoration",
+      Place::Channels => "addChannelDecoration",
    }
 }
 
@@ -344,7 +345,8 @@ fn evaluate_decorations_in_ctx<'js>(
    let Ok(arg) = Object::new(ctx.clone()) else {
       return Vec::new();
    };
-   let _ = arg.set("userId", user_id.to_string());
+   let key = if place == Place::Channels { "channelId" } else { "userId" };
+   let _ = arg.set(key, user_id.to_string());
 
    let mut out = Vec::new();
    for decoration in &snapshot {
@@ -1830,7 +1832,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
-   for place in [Place::Members, Place::Headers] {
+   for place in [Place::Members, Place::Headers, Place::Channels] {
       let owner = plugin.to_owned();
       ui.set(
          api_name(place),

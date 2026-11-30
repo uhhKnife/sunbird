@@ -22,8 +22,7 @@ use std::{
 
 #[cfg(target_os = "linux")] use linux::Host as Os;
 #[cfg(target_os = "macos")] use macos::Host as Os;
-#[cfg(all(target_os = "macos", debug_assertions))]
-pub use macos::input;
+#[cfg(target_os = "macos")] pub use macos::input;
 #[cfg(target_os = "macos")] pub use macos::redraw_windows;
 #[cfg(windows)] use windows::Host as Os;
 
@@ -176,6 +175,11 @@ trait DesktopHost {
    fn set_autostart(_enabled: bool) -> Result<(), Error> {
       Err(Error::Unsupported)
    }
+
+   /// Makes `discord://` links start Discord through [`Self::launcher`].
+   fn claim_links() -> Result<(), Error> {
+      Err(Error::Unsupported)
+   }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -197,11 +201,11 @@ pub fn start_tray(config: TrayConfig) {
 }
 
 /// The `DevTools` shortcut as Sunbird's pages name it: Command on macOS, where
-/// Control-Shift-I would be out of place, Control elsewhere.
+/// Control-Shift-C would be out of place, Control elsewhere.
 pub const DEVTOOLS_SHORTCUT: &str = if cfg!(target_os = "macos") {
-   "Cmd+Shift+I"
+   "Cmd+Shift+C"
 } else {
-   "Ctrl+Shift+I"
+   "Ctrl+Shift+C"
 };
 
 /// A letter or digit pressed with Control or Alt while Discord's main window
@@ -308,6 +312,11 @@ pub fn launcher() -> Option<PathBuf> {
 /// Adds or removes the OS entry that starts Sunbird's launcher at login.
 pub fn set_autostart(enabled: bool) -> Result<(), Error> {
    Os::set_autostart(enabled)
+}
+
+/// Makes `discord://` links open Discord with Sunbird.
+pub fn claim_links() -> Result<(), Error> {
+   Os::claim_links()
 }
 
 /// Shows a short desktop toast / notification message.

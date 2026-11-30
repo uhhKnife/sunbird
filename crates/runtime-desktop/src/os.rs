@@ -8,7 +8,7 @@ use phoenix_hook::image::Image;
 pub trait DesktopOs {
    /// Hooks what [`Self::force_redraw`] needs, from `prepare` before
    /// Discord's own code runs.
-   fn install(image: &Image<'static>);
+   fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>);
 
    /// Makes every visible GPUI window in this process render a frame soon,
    /// from any thread. `validation_offset` is where GPUI's Windows window
@@ -16,6 +16,10 @@ pub trait DesktopOs {
    fn force_redraw(validation_offset: usize);
 
    /// The calling thread's id as the OS and debuggers show it.
+   #[cfg_attr(
+      not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), target_os = "macos")),
+      expect(dead_code, reason = "phoenix.native.hook, its one reader, has no arm64 Linux stub")
+   )]
    fn current_thread_id() -> u32;
 
    /// Where `image` is mapped, so addresses print as the offsets `sigscan`
@@ -65,7 +69,7 @@ mod windows {
    pub struct Windows;
 
    impl DesktopOs for Windows {
-      fn install(_image: &Image<'static>) {}
+      fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
 
       fn force_redraw(validation_offset: usize) {
          let target = (std::process::id(), validation_offset);
@@ -138,13 +142,21 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
    use std::{
+      ffi::{
+         CStr,
+         c_char,
+         c_void,
+      },
+      ptr::NonNull,
       sync::{
          Mutex,
          OnceLock,
          PoisonError,
          atomic::{
+            AtomicPtr,
             AtomicU8,
             AtomicU64,
+            AtomicUsize,
             Ordering,
          },
       },
@@ -152,6 +164,7 @@ mod linux {
    };
 
    use phoenix_hook::{
+      Inline,
       image::Image,
       x86,
    };
@@ -276,7 +289,12 @@ mod linux {
    /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
    /// drivers and freeze the clip.
    fn skip_va_scaler(image: &Image<'static>) {
-      let skip = match desktop::va_scaler_lookup(image) {
+      let skip = if crate::X86_CODE {
+         desktop::va_scaler_lookup(image)
+      } else {
+         phoenix_sigs::macos::va_scaler_lookup(image)
+      };
+      let skip = match skip {
          Ok(skip) => skip,
          Err(err) => {
             log::warn!("desktop video: {err}, clips keep vapostproc");
@@ -285,10 +303,137 @@ mod linux {
       };
       // SAFETY: rewrites one branch to its unconditional form, from `prepare`
       // before Discord's threads run.
-      match unsafe { image.write_code(skip.at, skip.patch) } {
+      match unsafe { image.write_code(skip.at, &skip.patch[..skip.len]) } {
          Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.at),
          Err(err) => log::warn!("desktop video: {err}"),
       }
+   }
+
+   /// A Rust `&str` as Discord passes it.
+   #[repr(C)]
+   struct Str {
+      ptr: *const u8,
+      len: usize,
+   }
+
+   impl Str {
+      /// # Safety
+      ///
+      /// `self` is a live `&str`.
+      unsafe fn is(&self, text: &[u8]) -> bool {
+         // SAFETY: forwarded from the caller.
+         self.len == text.len() && unsafe { std::slice::from_raw_parts(self.ptr, self.len) } == text
+      }
+   }
+
+   /// `<[(&str, &str)]>::contains(table, &(plugin, element))`.
+   type ContainsFn = unsafe extern "C" fn(*const [Str; 2], usize, usize) -> bool;
+
+   static FALLBACK_TABLE: AtomicUsize = AtomicUsize::new(0);
+   static CONTAINS: OnceLock<ContainsFn> = OnceLock::new();
+
+   /// Adds `GStreamer`'s `avdec_h264` to the software decoders Linux playback
+   /// allows (`vp8dec`, `vp9dec`, `dav1ddec`), which only take H.264 when no
+   /// hardware decoder does. Linux arm64 builds pin no `OpenH264` binary, so
+   /// without it H.264 never plays on machines without a hardware decoder.
+   fn allow_avdec_h264(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = crate::located::get("locate::video_fallbacks", || {
+         phoenix_sigs::locate::video::video_fallbacks(ix)
+      });
+      let found = match found {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("desktop video: {err}, avdec_h264 stays refused");
+            return;
+         },
+      };
+      FALLBACK_TABLE.store(found.table, Ordering::Release);
+      // SAFETY: from `prepare`, before Discord's threads run, so `CONTAINS` is
+      // set before the detour's first call; the detour keeps `contains`' ABI.
+      let Some(trampoline) = (unsafe {
+         crate::hook::<ContainsFn>(
+            image,
+            found.contains,
+            contains_detour as *const () as usize,
+            "desktop video",
+         )
+      }) else {
+         return;
+      };
+      let _ = CONTAINS.set(trampoline);
+      log::info!("desktop video: avdec_h264 allowed @ {:#x}", found.contains);
+   }
+
+   unsafe extern "C" fn contains_detour(key: *const [Str; 2], table: usize, len: usize) -> bool {
+      if table == FALLBACK_TABLE.load(Ordering::Acquire) {
+         // SAFETY: Discord passes a live `(&str, &str)`.
+         let [plugin, element] = unsafe { &*key };
+         // SAFETY: as above.
+         if unsafe { plugin.is(b"libav") && element.is(b"avdec_h264") } {
+            return true;
+         }
+      }
+      let Some(contains) = CONTAINS.get() else {
+         return false;
+      };
+      // SAFETY: the trampoline runs `contains` with Discord's own arguments.
+      unsafe { contains(key, table, len) }
+   }
+
+   /// `gst_caps_from_string(text)`.
+   type CapsFromStringFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+
+   static CAPS_FROM_STRING: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+   /// Lets the zero-copy video sink take frames in system memory as well, so
+   /// a stream only a software fallback decodes negotiates instead of
+   /// playbin skipping the decoder as incompatible with the sink. Hardware
+   /// decoders still take the DMA-BUF caps, which come first.
+   fn offer_system_frames() {
+      // SAFETY: a NUL-terminated name; Discord plays video through the same
+      // library, so this only loads it earlier.
+      let lib = unsafe { libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW) };
+      if lib.is_null() {
+         log::info!("desktop video: no libgstreamer, zero-copy caps stay");
+         return;
+      }
+      // SAFETY: a live handle and a NUL-terminated name.
+      let target = NonNull::new(unsafe { libc::dlsym(lib, c"gst_caps_from_string".as_ptr()) });
+      let detour = NonNull::new((caps_from_string_detour as *const ()).cast_mut().cast());
+      let (Some(target), Some(detour)) = (target, detour) else {
+         log::warn!("desktop video: libgstreamer has no gst_caps_from_string");
+         return;
+      };
+      // SAFETY: from `prepare`, before Discord's threads run; the detour has
+      // the target's C signature and reads the original from the slot sunhook
+      // fills before the jump.
+      match unsafe { Inline::attach_into(target, detour, &CAPS_FROM_STRING) } {
+         Ok(_) => log::info!("desktop video: zero-copy sink also takes system memory"),
+         Err(err) => log::warn!("desktop video: {err}"),
+      }
+   }
+
+   unsafe extern "C" fn caps_from_string_detour(text: *const c_char) -> *mut c_void {
+      const ZERO_COPY: &[u8] = b"video/x-raw(memory:DMABuf),format=DMA_DRM,";
+      const SYSTEM: &[u8] = b";video/x-raw,format=(string){NV12,I420}";
+      // SAFETY: sunhook stores the original before the jump goes in.
+      let original = unsafe {
+         std::mem::transmute::<*mut c_void, CapsFromStringFn>(
+            CAPS_FROM_STRING.load(Ordering::Acquire),
+         )
+      };
+      if !text.is_null() {
+         // SAFETY: GStreamer takes a NUL-terminated string.
+         let caps = unsafe { CStr::from_ptr(text) }.to_bytes();
+         if caps.starts_with(ZERO_COPY) {
+            let both = [caps, SYSTEM, b"\0"].concat();
+            // SAFETY: `both` is NUL-terminated and outlives the call, which
+            // copies what it parses.
+            return unsafe { original(both.as_ptr().cast()) };
+         }
+      }
+      // SAFETY: Discord's own argument.
+      unsafe { original(text) }
    }
 
    /// `Option<Rc<dyn PlatformDisplay>>`, `ptr` 0 for `None`.
@@ -369,15 +514,26 @@ mod linux {
       Some((first.ptr, first.vtable))
    }
 
-   fn install_primary_display(image: &Image<'static>) {
-      let found = match crate::located::get("desktop::linux_primary_display", || {
-         desktop::linux_primary_display(image)
-      }) {
+   fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = crate::located::get("locate::linux_primary_display", || {
+         phoenix_sigs::locate::linux_primary_display(ix)
+      });
+      let found = match found {
          Ok(found) => found,
          Err(err) => {
             log::warn!("desktop overlay: {err}");
             return;
          },
+      };
+      // `displays` returns through `x8` on arm64.
+      let displays = if crate::X86_CODE {
+         Some(found.displays)
+      } else {
+         phoenix_hook::image::sret_caller(found.displays)
+      };
+      let Some(displays) = displays else {
+         log::warn!("desktop overlay: no memory for a displays thunk");
+         return;
       };
       // SAFETY: from `prepare`, before Discord's threads run.
       let trampoline = match unsafe {
@@ -396,7 +552,7 @@ mod linux {
       let _ = PRIMARY_DISPLAY.set(unsafe {
          PrimaryDisplay {
             orig:     std::mem::transmute::<usize, PrimaryDisplayFn>(trampoline),
-            displays: std::mem::transmute::<usize, DisplaysFn>(found.displays),
+            displays: std::mem::transmute::<usize, DisplaysFn>(displays),
          }
       });
       log::info!(
@@ -408,17 +564,21 @@ mod linux {
    pub struct Linux;
 
    impl DesktopOs for Linux {
-      fn install(image: &Image<'static>) {
+      fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          skip_va_scaler(image);
-         install_primary_display(image);
-         let found =
-            match crate::located::get("desktop::wayland_frame", || desktop::wayland_frame(image)) {
-               Ok(found) => found,
-               Err(err) => {
-                  log::warn!("desktop redraw: {err}, plugin UI waits for the next frame");
-                  return;
-               },
-            };
+         allow_avdec_h264(image, ix);
+         offer_system_frames();
+         install_primary_display(image, ix);
+         let found = crate::located::get("locate::wayland_frame", || {
+            phoenix_sigs::locate::wayland_frame(ix)
+         });
+         let found = match found {
+            Ok(found) => found,
+            Err(err) => {
+               log::warn!("desktop redraw: {err}, plugin UI waits for the next frame");
+               return;
+            },
+         };
          // SAFETY: from `prepare`, before Discord's threads run; the detour
          // has `frame`'s signature.
          let trampoline =
@@ -490,7 +650,7 @@ mod macos {
       /// Points Discord's relaunch after an update at the launcher in
       /// `$SUNBIRD`, set by the copy's Info.plist, since the updated bundle is
       /// signed by Discord again and ignores the loader.
-      fn install(image: &Image<'static>) {
+      fn install(image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {
          const SCRIPT: &[u8] = br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
 
          let at = match phoenix_sigs::macos::relaunch_script(image) {

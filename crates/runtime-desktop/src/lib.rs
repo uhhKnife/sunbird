@@ -2,14 +2,12 @@
 //! Sunbird pages in User Settings, message accessories, member list
 //! decorations and the tray.
 
-#![cfg(any(
-   windows,
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64")
-))]
+#![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+mod avatar_viewer;
 mod badges;
+mod cache;
 mod call_idle;
 mod channels;
 mod client_commands;
@@ -23,6 +21,7 @@ mod discord_version;
 mod double_click;
 mod emoji;
 mod fetch;
+mod forward;
 mod gateway_send;
 mod gpui;
 mod gpui_font;
@@ -43,6 +42,9 @@ mod ready;
 mod recovery;
 #[cfg(windows)]
 mod restart;
+mod rows;
+mod server_list;
+mod server_tooltip;
 mod settings;
 mod shortcuts;
 mod sidebar;
@@ -51,6 +53,7 @@ mod staff;
 mod sticker;
 mod stream;
 mod toolbar;
+mod user_panel;
 
 use std::{
    ffi::c_void,
@@ -96,6 +99,11 @@ use phoenix_sigs::registry::GatewayRegistry;
 use rquickjs::{
    Ctx,
    Object,
+};
+
+use crate::os::{
+   DesktopOs,
+   Os,
 };
 
 struct Desktop;
@@ -184,10 +192,10 @@ pub(crate) unsafe fn hook_sret<F: Copy>(
 ) -> Option<F> {
    const { assert!(size_of::<F>() == size_of::<usize>()) };
    // SAFETY: forwarded from the caller.
-   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-   let hooked = unsafe { image.hook_sret_entry(target, detour) };
+   #[cfg(arm64_desktop)]
+   let hooked = unsafe { image.hook_sret_entry(target, detour, None) };
    // SAFETY: forwarded from the caller.
-   #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+   #[cfg(not(arm64_desktop))]
    let hooked = unsafe { image.hook_entry(target, detour) };
    let orig = match hooked {
       Ok(orig) => orig,
@@ -211,6 +219,7 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
+#[expect(clippy::too_many_lines, reason = "one line per feature, in install order")]
 pub fn prepare(home: &Path) -> Result<(), Error> {
    use health::{
       critical,
@@ -223,7 +232,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);
    critical("access_gate", open_access_gate(&image, &ix));
-   open_gate_extras(&image);
+   open_gate_extras(&image, &ix);
    settings::install(&image, &ix);
    critical(
       "gpui",
@@ -240,6 +249,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("restart", || restart::install(&image));
    feature("staff", || staff::prepare(&ix));
    modal::install(&image);
+   feature("modal_dismiss", || modal::install_dismiss(&ix));
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
@@ -251,20 +261,25 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
    feature("members", || members::install(&image));
-   feature("channels", || channels::install(&image));
+   feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&image));
    } else {
-      #[cfg(target_os = "macos")]
+      #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image));
    }
    feature("counts", || counts::install(&image, &ix));
+   feature("server_tooltip", || server_tooltip::install(&image, &ix));
+   feature("server_list", || server_list::install(&image, &ix));
+   feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    feature("icons", || icons::install(&image));
    feature("composer", || composer::install(&image));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   feature("user_panel", || user_panel::install(&image, &ix));
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
+   feature("forward", || forward::install(&ix));
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
@@ -275,7 +290,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
-   feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
+   feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let walked = located::get("registry::gateway", || {
@@ -293,7 +308,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       registry.as_ref().map(|_| ()).map_err(ToString::to_string),
    );
    if registry.is_ok() {
-      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      // Before the direct-call hooks: READY is found from the handler's first
+      // call, which reads as the hook's jump once the handler is hooked.
+      feature("ready", || ready::install(&image, &ix));
+      #[cfg(arm64_desktop)]
       feature("direct_calls", || route_direct_calls(&image));
       discord::install(&image);
       critical(
@@ -304,9 +322,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("optimistic_delete", || {
          accessories::install_optimistic_delete(&image, &ix);
       });
-      feature("ready", || ready::install(&image, &ix));
    }
-   #[cfg(target_os = "macos")]
+   #[cfg(arm64_desktop)]
    feature("message_writer", || message::writer::install(&image));
    health::log_summary();
    located::save();
@@ -322,8 +339,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
 pub fn open_gate_only() -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
-   let _ = open_access_gate(&image, &located::LazyIndex::new(&image));
-   open_gate_extras(&image);
+   let ix = located::LazyIndex::new(&image);
+   let _ = open_access_gate(&image, &ix);
+   open_gate_extras(&image, &ix);
    #[cfg(windows)]
    restart::install(&image);
    Ok(())
@@ -395,11 +413,13 @@ fn open_access_gate(
 
 /// What opens beside the gate: message alerts a gated client drops, and on
 /// macOS the webview stacking hCaptcha needs.
-fn open_gate_extras(image: &Image<'static>) {
+fn open_gate_extras(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
    if X86_CODE {
       health::feature("notification_gate", || open_notification_gate(image));
    } else {
-      health::feature("notification_gate", || close_enforced(image));
+      health::feature("notification_gate", || close_enforced(image, ix));
+      // Linux's webviews have no frame to order under.
+      #[cfg(target_os = "macos")]
       health::feature("webview_pages", || keep_pages_over_frame(image));
    }
 }
@@ -407,7 +427,20 @@ fn open_gate_extras(image: &Image<'static>) {
 /// Makes macOS's `client_access::enforced` answer false. `push_access` asks it
 /// without the access function and drops every message alert for a gated
 /// account, notifications and their sounds included.
-fn close_enforced(image: &Image<'static>) {
+#[cfg_attr(
+   not(target_os = "linux"),
+   expect(
+      unused_variables,
+      reason = "macOS reads `enforced` off the access read"
+   )
+)]
+fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+   // Linux's access read doesn't call `enforced`, which is found by shape.
+   #[cfg(target_os = "linux")]
+   let enforced = located::get("locate::elf_access_enforced", || {
+      phoenix_sigs::locate::elf_access_enforced(ix).map(|func| func.start)
+   });
+   #[cfg(not(target_os = "linux"))]
    let enforced = phoenix_sigs::macos::access_read(image)
       .and_then(|read| phoenix_sigs::macos::access_enforced(image, read));
    // SAFETY: as for the access function in `open_access_gate`.
@@ -421,6 +454,7 @@ fn close_enforced(image: &Image<'static>) {
 /// Keeps macOS embedded webviews above `GPUIView` so mouse clicks reach
 /// interactive modals like hCaptcha (release builds ignore
 /// `LIBDISCORD_MAC_PAGES_OVER_FRAME`).
+#[cfg(target_os = "macos")]
 fn keep_pages_over_frame(image: &Image<'static>) {
    let func = match phoenix_sigs::macos::pages_under_frame(image) {
       Ok(func) => func,
@@ -440,7 +474,7 @@ fn keep_pages_over_frame(image: &Image<'static>) {
 /// handler directly past the registry (macOS deletes your own message that
 /// way). Each stub passes its own trampoline in `x3` so events missing from the
 /// registry still fall back to Discord's original handler.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(arm64_desktop)]
 fn route_direct_calls(image: &Image<'static>) {
    let detour = phoenix_runtime::gateway::entry_detour_with_fallback();
    let handlers = phoenix_runtime::gateway::handlers();
@@ -589,6 +623,10 @@ impl Platform for Desktop {
       );
       phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
       std::thread::spawn(discord_version::check);
+      match phoenix_ui_desktop::claim_links() {
+         Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
+         Err(err) => log::info!("discord links stay with Discord: {err}"),
+      }
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {

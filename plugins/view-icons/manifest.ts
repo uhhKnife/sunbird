@@ -1,5 +1,5 @@
 export default {
-   description: "Opens a message author's avatar at full size, from the message menu",
+   description: "Lets you copy and save avatars opened in the media viewer (Desktop)",
    version: "1.0.0",
-   author: "Lil Poop",
+   author: "acasamit",
 } satisfies Phoenix.Manifest;

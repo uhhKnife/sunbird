@@ -230,6 +230,13 @@ unsafe extern "system" {
    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
    fn GetCurrentProcessId() -> u32;
+   fn CreateEventW(
+      attributes: *const c_void,
+      manual_reset: i32,
+      initial_state: i32,
+      name: *const u16,
+   ) -> *mut c_void;
+   fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
 }
 
 #[link(name = "shell32")]
@@ -243,6 +250,12 @@ unsafe extern "system" {
       show_cmd: i32,
    ) -> isize;
    fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+   fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+   fn CoUninitialize();
 }
 
 #[repr(C)]
@@ -602,7 +615,7 @@ unsafe extern "system" fn tray_wnd_proc(
                unsafe {
                   let menu = CreatePopupMenu();
                   if !menu.is_null() {
-                     let devtools_lbl = wide("Open DevTools\tCtrl+Shift+I");
+                     let devtools_lbl = wide("Open DevTools\tCtrl+Shift+C");
                      let reload_lbl = wide("Reload All Plugins");
                      let update_lbl = wide("Check for Updates");
                      let copy_lbl = wide("Copy DevTools URL");
@@ -700,7 +713,46 @@ fn copy(text: &str) -> Result<(), Error> {
    Ok(())
 }
 
+/// Opens `target` from a thread of its own. `ShellExecuteW` pumps window
+/// messages while it works, and from Discord's UI thread in the middle of an
+/// event (the `DevTools` shortcut, a link) that pump re-enters GPUI, which
+/// panics on the `App` it already borrowed and takes Discord down.
 fn open(target: &str) -> Result<(), Error> {
+   let target = target.to_owned();
+   std::thread::Builder::new()
+      .name("sunbird-open".to_owned())
+      .spawn(move || {
+         // The target is not logged: the DevTools URL carries the debug
+         // shell's token.
+         if let Err(err) = shell_open(&target) {
+            log::warn!("open: {err}");
+         }
+      })
+      .map(drop)
+      .map_err(|err| {
+         Error::Platform {
+            message: format!("open: {err}"),
+         }
+      })
+}
+
+/// `ShellExecuteW` with COM set up first, as it needs for the shell
+/// extensions it may hand `target` to.
+fn shell_open(target: &str) -> Result<(), Error> {
+   /// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`.
+   const COINIT: u32 = 0x2 | 0x4;
+   // SAFETY: initializes COM for this new thread only, and is undone below
+   // when it succeeded.
+   let com = unsafe { CoInitializeEx(ptr::null_mut(), COINIT) } >= 0;
+   let opened = shell_execute(target);
+   if com {
+      // SAFETY: pairs the successful `CoInitializeEx` above on this thread.
+      unsafe { CoUninitialize() };
+   }
+   opened
+}
+
+fn shell_execute(target: &str) -> Result<(), Error> {
    let op = wide("open");
    let target = wide(target);
    // SAFETY: NUL-terminated UTF-16 strings passed to ShellExecuteW.
@@ -798,6 +850,12 @@ const REG_SZ: u32 = 1;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Sunbird";
+const PROTOCOL_KEY: &str = r"Software\Classes\discord";
+const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
+const KEY_NOTIFY: u32 = 0x0010;
+const REG_NOTIFY_CHANGE_LAST_SET: u32 = 0x0004;
+const RRF_RT_REG_SZ: u32 = 0x0002;
+const INFINITE: u32 = u32::MAX;
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -821,6 +879,22 @@ unsafe extern "system" {
       len: u32,
    ) -> i32;
    fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
+   fn RegGetValueW(
+      key: isize,
+      sub_key: *const u16,
+      value: *const u16,
+      flags: u32,
+      kind: *mut u32,
+      data: *mut c_void,
+      len: *mut u32,
+   ) -> i32;
+   fn RegNotifyChangeKeyValue(
+      key: isize,
+      watch_subtree: i32,
+      filter: u32,
+      event: *mut c_void,
+      asynchronous: i32,
+   ) -> i32;
    fn RegCloseKey(key: isize) -> i32;
 }
 
@@ -844,49 +918,113 @@ fn launcher() -> Option<PathBuf> {
 }
 
 fn set_autostart(enabled: bool) -> Result<(), Error> {
-   use std::os::windows::ffi::OsStrExt as _;
-
    let command = if enabled {
-      let launcher = launcher().ok_or_else(|| {
-         Error::Platform {
-            message: "the Sunbird launcher is not installed".to_owned(),
-         }
-      })?;
-      let quoted = format!("\"{}\"", launcher.display());
-      Some(
-         std::ffi::OsStr::new(&quoted)
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<u16>>(),
-      )
+      Some(format!("\"{}\"", installed_launcher()?.display()))
    } else {
       None
    };
-   let reg_err = |what: &str, code: i32| {
-      Error::Platform {
-         message: format!("{what}: {}", std::io::Error::from_raw_os_error(code)),
+   write_value(RUN_KEY, RUN_VALUE, command.as_deref())
+}
+
+/// Keeps `discord://` links on the launcher. Discord registers its own exe
+/// on every start, later than Sunbird starts, so a link clicked while Discord
+/// is closed would open it without Sunbird. Registrations naming another exe,
+/// like the Electron client's, stay untouched.
+fn claim_links() -> Result<(), Error> {
+   let command = format!("\"{}\" -- --url -- \"%1\"", installed_launcher()?.display());
+   let phoenix = std::env::current_exe()
+      .map_err(|err| {
+         Error::Platform {
+            message: format!("current exe: {err}"),
+         }
+      })?
+      .display()
+      .to_string()
+      .to_lowercase();
+   let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
+   thread::Builder::new()
+      .name("sunbird-links".to_owned())
+      .spawn(move || keep_links(watched, &command, &phoenix))
+      .map_err(|err| {
+         Error::Platform {
+            message: format!("links thread: {err}"),
+         }
+      })?;
+   Ok(())
+}
+
+fn keep_links(watched: isize, command: &str, phoenix: &str) {
+   // SAFETY: an unnamed auto-reset event with default security.
+   let changed = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+   if changed.is_null() {
+      log::warn!(
+         "discord links: CreateEventW: {}",
+         std::io::Error::last_os_error()
+      );
+      return;
+   }
+   loop {
+      // Armed before the check, so a write between the check and the wait
+      // still signals.
+      // SAFETY: `watched` is open with KEY_NOTIFY and `changed` is a live
+      // event.
+      let armed =
+         unsafe { RegNotifyChangeKeyValue(watched, 1, REG_NOTIFY_CHANGE_LAST_SET, changed, 1) };
+      if armed != 0 {
+         let err = std::io::Error::from_raw_os_error(armed);
+         log::warn!("discord links: RegNotifyChangeKeyValue: {err}");
+         return;
       }
-   };
-   let (sub_key, name) = (wide(RUN_KEY), wide(RUN_VALUE));
-   let mut key = 0;
-   // SAFETY: `sub_key` is NUL-terminated and `key` receives the opened handle.
-   let opened = unsafe {
-      RegCreateKeyExW(
+      let reclaim = read_default(LINK_KEY)
+         .is_none_or(|current| current != command && current.to_lowercase().contains(phoenix));
+      if reclaim && let Err(err) = write_value(LINK_KEY, "", Some(command)) {
+         log::warn!("discord links: {err}");
+         return;
+      }
+      // SAFETY: `changed` is a live event handle.
+      unsafe { WaitForSingleObject(changed, INFINITE) };
+   }
+}
+
+/// The default value of `HKEY_CURRENT_USER\{sub_key}`, when it is a string.
+fn read_default(sub_key: &str) -> Option<String> {
+   let sub_key = wide(sub_key);
+   let mut buf = [0u16; 1024];
+   let mut len = u32::try_from(size_of_val(&buf)).unwrap_or(u32::MAX);
+   // SAFETY: `sub_key` is NUL-terminated and `len` is `buf`'s size in bytes.
+   let read = unsafe {
+      RegGetValueW(
          HKEY_CURRENT_USER,
          sub_key.as_ptr(),
-         0,
          ptr::null(),
-         0,
-         KEY_SET_VALUE,
-         ptr::null(),
-         &raw mut key,
+         RRF_RT_REG_SZ,
          ptr::null_mut(),
+         buf.as_mut_ptr().cast(),
+         &raw mut len,
       )
    };
-   if opened != 0 {
-      return Err(reg_err("RegCreateKeyExW", opened));
+   if read != 0 {
+      return None;
    }
-   let result = command.as_ref().map_or_else(
+   let units = &buf[..len as usize / 2];
+   let text = units.strip_suffix(&[0]).unwrap_or(units);
+   Some(String::from_utf16_lossy(text))
+}
+
+fn installed_launcher() -> Result<PathBuf, Error> {
+   launcher().ok_or_else(|| {
+      Error::Platform {
+         message: "the Sunbird launcher is not installed".to_owned(),
+      }
+   })
+}
+
+/// Sets `name` under `HKEY_CURRENT_USER\{sub_key}` to `value`, or deletes it
+/// for `None`. An empty `name` is the key's default value.
+fn write_value(sub_key: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+   let key = open_key(sub_key, KEY_SET_VALUE)?;
+   let name = wide(name);
+   let result = value.map(wide).map_or_else(
       || {
          // SAFETY: `key` is open for setting values and `name` is
          // NUL-terminated.
@@ -897,12 +1035,12 @@ fn set_autostart(enabled: bool) -> Result<(), Error> {
             Err(reg_err("RegDeleteValueW", deleted))
          }
       },
-      |command| {
-         let len = u32::try_from(size_of_val(command.as_slice())).unwrap_or(u32::MAX);
-         // SAFETY: `key` is open for setting values and `command` is a
+      |value| {
+         let len = u32::try_from(size_of_val(value.as_slice())).unwrap_or(u32::MAX);
+         // SAFETY: `key` is open for setting values and `value` is a
          // NUL-terminated UTF-16 string of `len` bytes.
          let set =
-            unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, command.as_ptr().cast(), len) };
+            unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), len) };
          if set == 0 {
             Ok(())
          } else {
@@ -913,6 +1051,37 @@ fn set_autostart(enabled: bool) -> Result<(), Error> {
    // SAFETY: opened above and closed once.
    unsafe { RegCloseKey(key) };
    result
+}
+
+/// Opens or creates `HKEY_CURRENT_USER\{sub_key}` with `access`.
+fn open_key(sub_key: &str, access: u32) -> Result<isize, Error> {
+   let sub_key = wide(sub_key);
+   let mut key = 0;
+   // SAFETY: `sub_key` is NUL-terminated and `key` receives the opened handle.
+   let opened = unsafe {
+      RegCreateKeyExW(
+         HKEY_CURRENT_USER,
+         sub_key.as_ptr(),
+         0,
+         ptr::null(),
+         0,
+         access,
+         ptr::null(),
+         &raw mut key,
+         ptr::null_mut(),
+      )
+   };
+   if opened == 0 {
+      Ok(key)
+   } else {
+      Err(reg_err("RegCreateKeyExW", opened))
+   }
+}
+
+fn reg_err(what: &str, code: i32) -> Error {
+   Error::Platform {
+      message: format!("{what}: {}", std::io::Error::from_raw_os_error(code)),
+   }
 }
 
 pub struct Host;
@@ -932,6 +1101,10 @@ impl DesktopHost for Host {
 
    fn set_autostart(enabled: bool) -> Result<(), Error> {
       set_autostart(enabled)
+   }
+
+   fn claim_links() -> Result<(), Error> {
+      claim_links()
    }
 
    fn copy(text: &str) -> Result<(), Error> {

@@ -8,110 +8,164 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Op,
-      Reg,
       Step,
       Value,
+      flow::{
+         self,
+         Val,
+      },
    },
-   one,
 };
 
-/// `0x48190800`: the stamp in milliseconds plus 14 days, the expiry instant.
-const EXPIRY: &[u8] = &[0x00, 0x08, 0x19, 0x48];
-/// `0x240C8400`: 7 days in milliseconds, when the nag starts.
-const NAG: &[u8] = &[0x00, 0x84, 0x0C, 0x24];
-const RAX: Reg = 0;
+/// 14 days in milliseconds, added to the build stamp for the expiry instant.
+const EXPIRY: u64 = 14 * 86_400_000;
+/// 7 days in milliseconds, when the nag starts.
+const NAG: u64 = 7 * 86_400_000;
+/// The release channel the function dispatches on first, `+0x11` or `+0x12`
+/// on the newer struct.
+const CHANNEL: [isize; 2] = [0x11, 0x12];
+/// How far into the function the channel compare sits: x86 tests alpha (3)
+/// or ranges over the channels, arm64 walks 1, 2 and 3.
+const OPENING: usize = 8;
 
-/// Where `build_expiry` answers the build stamp's state, the function whose
-/// entry the runtime rewrites to its own "not expiring" tail.
-///
-/// The candidates are the functions holding the 14-day constant, and the
-/// channel dispatch, the 7-day constant and the tail are checked through the
-/// typed layer inside the candidate's bounds: the tail is the very
-/// store-and-return the rewrite installs, so the result slot, the store
-/// width and the return are read from the shipped bytes instead of assumed.
-pub fn state(ix: &Index<'_>) -> Found<usize> {
-   let mut states = ix
-      .image
-      .find_bytes(EXPIRY)
-      .into_iter()
-      .filter_map(|hit| ix.function(hit).map(|func| (func.start, func.end)))
-      .filter(|&(state, end)| is_state(ix, state, end))
-      .collect::<Vec<_>>();
-   states.sort_unstable();
-   states.dedup();
-   let (state, _) = one("build expiry state", &states)?;
-   Ok(state)
+/// `build_expiry`'s state function and its own "not expiring" tail.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BuildExpiry {
+   /// The function the runtime rewrites.
+   pub state: usize,
+   /// Where the tail storing the "not expiring" tag and returning starts. It
+   /// reads nothing relative to where it runs, so its bytes work at `state`.
+   pub tail:  usize,
+   pub len:   usize,
 }
 
-/// Whether the function at `state..end` answers the build stamp's state.
-fn is_state(ix: &Index<'_>, state: usize, end: usize) -> bool {
-   let steps = ix.func(state).map_or(Vec::new(), |func| func.steps());
-   // The release channel at `+0x11` against 3 opens the function; the
-   // checkpoint function beside it compares 1 and 2.
-   let opens = matches!(
-      steps.get(..3),
-      Some(
-         [
-            Step {
-               op: Op::Load {
-                  offset: 0x11,
-                  size: 1,
-                  ..
-               },
-               ..
-            },
-            Step {
-               op: Op::Cmp {
-                  value: 3,
-                  ..
-               },
-               ..
-            },
-            Step {
-               op: Op::Branch(_),
-               ..
-            },
-         ]
-      )
-   );
-   if !opens {
+/// Finds [`BuildExpiry`] among what the functions panicking in
+/// `build_expiry.rs` call, two calls deep.
+///
+/// The state function opens on a compare of the release channel, holds the
+/// 14- and 7-day constants, and ends one arm storing the zero tag through the
+/// return slot (or zeroing the return register) and returning: that arm is
+/// the tail the rewrite copies to its entry, read from the shipped code rather
+/// than assumed.
+pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
+   let callees = |func: &Func<'_>| {
+      func
+         .calls()
+         .into_iter()
+         .filter_map(|callee| ix.function(callee).filter(|func| func.start == callee))
+         .collect::<Vec<_>>()
+   };
+   let mut near = ix
+      .source("build_expiry.rs")
+      .iter()
+      .flat_map(callees)
+      .collect::<Vec<_>>();
+   near.extend(near.iter().flat_map(callees).collect::<Vec<_>>());
+   near.sort_unstable_by_key(|func| func.start);
+   near.dedup_by_key(|func| func.start);
+   let found = near
+      .iter()
+      .filter(|func| opens(&func.head(OPENING)))
+      .filter_map(|func| expiry(ix, func))
+      .collect::<Vec<_>>();
+   crate::one("build expiry state", &found)
+}
+
+/// A one-byte load of the channel, then a compare on it.
+fn opens(head: &[Step]) -> bool {
+   let Some(load) = head.iter().position(|step| {
+      matches!(step.op, Op::Load { offset, size: 1, .. } if CHANNEL.contains(&offset))
+   }) else {
       return false;
+   };
+   head[load..]
+      .iter()
+      .any(|step| matches!(step.op, Op::Cmp { .. }))
+}
+
+fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+   let steps = func.steps();
+   // x86 adds the 14 days to a register and compares with the 7; arm64 builds
+   // both with `mov` and `movk`.
+   let holds = |want: u64| {
+      steps.iter().any(|step| {
+         match step.op {
+            Op::Imm { value, .. } | Op::Cmp { value, .. } => value == want,
+            Op::Offset { offset, .. } => u64::try_from(offset).is_ok_and(|offset| offset == want),
+            _ => false,
+         }
+      })
+   };
+   if !holds(EXPIRY) || !holds(NAG) {
+      return None;
    }
-   let body = ix.image.read(state, end - state).unwrap_or_default();
-   let has = |needle: &[u8]| body.windows(needle.len()).any(|window| window == needle);
-   if !has(NAG) {
-      return false;
-   }
-   // The hidden result slot is the ABI's first argument register, and the
-   // "not expiring" arm stores the zero tag through it and returns it.
-   let slot = ix.isa.arg(0).unwrap_or(u8::MAX);
-   steps.windows(3).any(|steps| {
-      matches!(
-         steps,
-         [
-            Step {
-               op: Op::Store {
-                  value: Value::Reg(value),
-                  base,
-                  offset: 0,
-                  size: 4,
+   let slot = ix.isa.slot()?;
+   let mut tails = Vec::new();
+   flow::walk(ix.isa, &steps, |at, step, regs| {
+      let zero = match step.op {
+         Op::Store {
+            value,
+            base,
+            offset: 0,
+            size: 4,
+         } if base == slot => {
+            match value {
+               Value::Imm(value) => value == 0,
+               Value::Reg(reg) => {
+                  ix.isa.zero() == Some(reg) || regs[usize::from(reg)] == Val::Imm(0)
                },
-               ..
-            },
-            Step {
-               op: Op::Move {
-                  dst,
-                  src,
-               },
-               ..
-            },
-            Step {
-               op: Op::Ret,
-               ..
-            },
-         ] if *value == RAX && *base == slot && *dst == RAX && *src == slot
-      )
+            }
+         },
+         _ => false,
+      };
+      if zero {
+         tails.push(at);
+      }
+   });
+   let zero = ix.isa.zero();
+   // Linux x86-64 0.1.0.2334 returns the state in registers: zeroing the
+   // return register and returning is the tail.
+   let in_register = || {
+      steps.windows(2).find_map(|pair| {
+         matches!((pair[0].op, pair[1].op), (Op::Imm { reg: 0, value: 0 }, Op::Ret))
+            .then(|| (pair[0].at, usize::from(pair[0].len) + usize::from(pair[1].len)))
+      })
+   };
+   let found = tails.into_iter().find_map(|at| tail(&steps, at, slot, zero)).or_else(in_register);
+   found.map(|(tail, len)| {
+      BuildExpiry {
+         state: func.start,
+         tail,
+         len,
+      }
    })
+}
+
+/// The tail around the zero store at `steps[at]`: the zeroing of its register
+/// right before it unless it stores the zero register, then nothing but
+/// moving the slot into the return register until the return.
+fn tail(steps: &[Step], at: usize, slot: u8, zero: Option<u8>) -> Option<(usize, usize)> {
+   let start = match (at.checked_sub(1).map(|before| steps[before].op), steps[at].op) {
+      (_, Op::Store { value: Value::Imm(0), .. }) => at,
+      (_, Op::Store { value: Value::Reg(stored), .. }) if zero == Some(stored) => at,
+      (Some(Op::Imm { reg, value: 0 }), Op::Store { value: Value::Reg(stored), .. })
+         if reg == stored =>
+      {
+         at - 1
+      },
+      _ => return None,
+   };
+   let after = steps.get(at + 1..)?;
+   let ret = after.iter().position(|step| step.op == Op::Ret)?;
+   let moves_slot = after[..ret]
+      .iter()
+      .all(|step| matches!(step.op, Op::Move { dst: 0, src } if src == slot));
+   if ret > 1 || !moves_slot {
+      return None;
+   }
+   let end = after[ret].at + usize::from(after[ret].len);
+   Some((steps[start].at, end - steps[start].at))
 }

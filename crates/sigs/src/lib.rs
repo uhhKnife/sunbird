@@ -8,18 +8,12 @@
 
 use std::ffi::c_void;
 
-#[cfg(desktop_locators)]
-pub mod desktop;
 #[cfg(feature = "file")] pub mod file;
-#[cfg(desktop_locators)]
-pub mod gateway_send;
-#[cfg(desktop_locators)]
-pub mod http;
 pub mod index;
+#[cfg(desktop_locators)]
+pub mod layout;
 pub mod ios;
 pub mod locate;
-#[cfg(desktop_locators)]
-pub mod macos;
 pub mod registry;
 
 /// What a locator found, or why this build does not match it.
@@ -80,7 +74,11 @@ pub const MACOS_MALLOC: &str = "MallocNanoZone";
 
 /// Name of the plugin bundle the patcher stores next to the loader in the APK's
 /// native library directory, a JSON object of plugin name to source.
+///
+/// Wasm plugins sit under their name plus [`WASM_SUFFIX`], as base64.
 pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
+
+pub const WASM_SUFFIX: &str = ".wasm";
 
 /// Offset of the handler pointer in a gateway registry entry `{name ptr, name
 /// len, handler}`.

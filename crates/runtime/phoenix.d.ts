@@ -1026,8 +1026,6 @@ declare namespace Phoenix {
     enqueue<P>(sig: Sig<P>, payload: Partial<P>): void;
     /// Present with `messages`.
     readonly messages: Messages;
-    readonly stream: Stream;
-    readonly appearance: Appearance;
     /// The raw view tree methods are present with `hooks`. Icon URLs must point at Discord's CDN
     /// without `http`.
     readonly ui: Ui;
@@ -1284,21 +1282,6 @@ declare namespace Phoenix {
     /// and while a handler exists, a sticker needing Nitro that no handler takes goes to Discord,
     /// which refuses it.
     onStickerPick(handler: (stickerId: string, ctx: UiContext) => boolean | void): Remover;
-  }
-
-  interface Stream {
-    /// Unlocks Go Live resolutions and framerates normally gated behind Nitro or server boost
-    /// tiers (1080p, 1440p, Source, 60 FPS) on Desktop Phoenix while the handle is active.
-    /// No-op on mobile.
-    unlockQuality(): Remover;
-  }
-
-  interface Appearance {
-    /// Unlocks Nitro color themes and app icons in User Settings, Appearance on Desktop Phoenix
-    /// while the handle is active. They apply on this client only. App icons stay locked when
-    /// Discord's premium feature lists differ from the ones their id was measured on. No-op on
-    /// mobile.
-    unlockNitro(): Remover;
   }
 
   /// `channelId` is the open channel, `reply` posts a local message there.
@@ -1637,7 +1620,8 @@ declare namespace Phoenix {
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
-    /// function to restore it. Desktop only knows `"composer.gift"`.
+    /// function to restore it. Desktop only knows `"composer.gift"` and `"dm.call"`,
+    /// which there takes the DM header's video call button with it.
     hide(accessibilityId: string): Remover;
     /// Hides the count of pending friend requests (the DM list's Friends row, the inbox's Friends
     /// tab, the Friends page's Pending tab and their share of the Home button's count) or message
@@ -1653,6 +1637,9 @@ declare namespace Phoenix {
     /// avatars opened from then on. Desktop only, absent on runtimes from before it, and a no-op
     /// where the viewer could not be hooked.
     unlockAvatarViewer?(): Remover;
+    /// Unlocks Go Live's Nitro and boost tiers (HD, 1080p, 1440p, Source, 60 FPS) until the
+    /// returned function runs. A no-op on mobile and where the checks could not be hooked.
+    unlockStreamQuality?(): Remover;
     /// Collapses the channel sidebar to the server rail until the returned function runs, the
     /// way Discord's member list toggle hides members. The width the user dragged it to comes
     /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
@@ -1729,6 +1716,13 @@ declare namespace Phoenix {
     /// hide it until the next `update`. Only Desktop Phoenix draws it; elsewhere it does
     /// nothing.
     addUserPanel(panel: UserPanel): UserPanelHandle;
+    /// Draws `before` above and `after` below a view Discord renders, found on each build by its
+    /// Rust type: a full path like `discord_desktop::ui::user_panel_view::PanelView`, or its last
+    /// segments when they name one type (`user_panel_view::PanelView`). `hidden` keeps the view
+    /// from drawing. The rows go first and last inside the view's own root when that is a div,
+    /// which keeps its place; a view of fixed size can clip them. Throws when the name matches no
+    /// view, or several. Desktop Phoenix on x86-64 only.
+    patchView?(name: string, patch: ViewPatch): ViewPatchHandle;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
@@ -1737,6 +1731,18 @@ declare namespace Phoenix {
     /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
     /// in the bottom right corner on desktop.
     toast(text: string): void;
+  }
+
+  interface ViewPatch {
+    before?: Rendered;
+    after?: Rendered;
+    hidden?: boolean;
+  }
+
+  /// Removes the patch; `update` draws it anew.
+  interface ViewPatchHandle {
+    (): void;
+    update(patch: ViewPatch): void;
   }
 
   interface CommandInfo {

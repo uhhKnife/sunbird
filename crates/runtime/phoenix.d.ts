@@ -985,6 +985,13 @@ declare namespace Phoenix {
         default?: string;
         onChange?(value: string): void;
       })
+    /// Any number of options from a fixed list, read in the order they're listed. Defaults to none.
+    | (SpecBase & {
+        type: "multiselect";
+        options: readonly { value: string; label?: string }[];
+        default?: readonly string[];
+        onChange?(value: string[]): void;
+      })
     | (SpecBase & { type: "number"; default?: number; onChange?(value: number): void })
     | (SpecBase & { type: "button"; onPress(): void });
 
@@ -993,6 +1000,8 @@ declare namespace Phoenix {
     ? boolean
     : S extends { type: "select"; options: readonly { value: infer V }[] }
       ? V
+      : S extends { type: "multiselect"; options: readonly { value: infer V }[] }
+      ? V[]
       : S extends { type: "text" | "secret" }
       ? string
       : S extends { type: "number" }
@@ -1431,6 +1440,9 @@ declare namespace Phoenix {
     | { type: "buttons"; buttons: ProfileAction[] };
 
   interface UserPanel {
+    /// A URL drawn as a small square before the title and subtitle, like a song's cover art.
+    /// A web image needs `http`, and one the plugin may not draw is left out.
+    image?: string;
     /// One line each unless broken with `\n`; text past the panel's width is cut, so wrap
     /// long text yourself.
     title: string;
@@ -1509,6 +1521,11 @@ declare namespace Phoenix {
     durationMs?: number;
     /// Runs when the notification banner is tapped, or on desktop when its Open button is pressed.
     onPress?(): void;
+    /// An `https` picture on the banner's left, like an avatar or a server icon, from a host the
+    /// plugin may load images from (Discord's CDN, or any with `http`). Desktop only.
+    image?: string;
+    /// The picture's shape, `"circle"` by default; `"square"` rounds its corners.
+    imageShape?: "circle" | "square";
   }
 
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
@@ -1523,6 +1540,11 @@ declare namespace Phoenix {
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
     /// `label` instead.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
+    /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
+    /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
+    /// elsewhere it does nothing.
+    addAccountButton(options: ButtonOptions): ButtonRemover;
     /// A line under each message's content, or after its timestamp with `placement: "header"`.
     /// It runs once per message and place, and the result is kept until `update`.
     addMessageAccessory(options: {
@@ -1625,8 +1647,8 @@ declare namespace Phoenix {
     hide(accessibilityId: string): Remover;
     /// Hides the count of pending friend requests (the DM list's Friends row, the inbox's Friends
     /// tab, the Friends page's Pending tab and their share of the Home button's count) or message
-    /// requests (the DM list's Message Requests row) until the returned function runs. The
-    /// requests themselves stay listed. Desktop only.
+    /// requests (the DM list's Message Requests row and their share of the Home button's count)
+    /// until the returned function runs. The requests themselves stay listed. Desktop only.
     hideCount?(count: "friendRequests" | "messageRequests"): Remover;
     /// Turns off Desktop Phoenix's solo DM call disconnect after 3 minutes (`"dmCall"`) or the
     /// guild AFK move and disconnect (`"guildAfk"`) until the returned function runs. Desktop

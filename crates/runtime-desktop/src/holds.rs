@@ -24,6 +24,7 @@ use crate::{
    },
    forward,
    reactions,
+   roles,
    sidebar,
    spotify::{
       self,
@@ -37,8 +38,10 @@ pub enum Hold {
    HiddenCount(Count),
    CallIdleOff(Timer),
    AvatarViewer,
+   FavoriteMedia,
    StreamQuality,
    CollapsedChannels,
+   ExpandRoles,
    StayAfterForward,
    QuickReactions(u8),
    HiddenGift,
@@ -59,11 +62,16 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    let taken = match hold {
       Hold::CollapsedChannels => sidebar::collapse(true),
+      Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
       Hold::Spotify(tweak) => spotify::acquire(tweak),
       Hold::AvatarViewer => avatar_viewer::ready(),
+      #[cfg(x86_desktop)]
+      Hold::FavoriteMedia => crate::favorite_media::ready(),
+      #[cfg(not(x86_desktop))]
+      Hold::FavoriteMedia => false,
       Hold::StreamQuality => stream::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) => true,
@@ -111,12 +119,14 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
             sidebar::collapse(false);
          },
          Hold::StayAfterForward => forward::release(),
+         Hold::ExpandRoles => roles::release(),
          Hold::HiddenGift => {
             composer::hide_gift(false);
          },
          Hold::Spotify(tweak) => spotify::release(tweak),
          Hold::QuickReactions(_) => reactions_gone = true,
          Hold::AvatarViewer
+         | Hold::FavoriteMedia
          | Hold::StreamQuality
          | Hold::HiddenCalls
          | Hold::HiddenCount(_)
@@ -146,6 +156,8 @@ fn apply(held: &[Held]) {
       if let Hold::CallIdleOff(timer) = entry.hold { Some(timer) } else { None }
    }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
+   #[cfg(x86_desktop)]
+   crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
 }

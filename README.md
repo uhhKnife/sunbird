@@ -32,7 +32,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
   ```
 
-- **macOS (Apple silicon):** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once.
+- **macOS (Apple silicon):** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once. If banners or Dock badges are missing, open **System Settings → Notifications**, select **Discord Phoenix** (or **Sunbird** if listed), and turn on **Allow Notifications** and **Badge application icon**.
 
   ```sh
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh
@@ -87,6 +87,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`platform-indicators`](plugins/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`read-all`](plugins/read-all) | Adds a button under Home in the server list that marks every server as read (Desktop) |
 | [`reviewdb`](plugins/reviewdb) | Adds a ReviewDB tab to user profiles |
+| [`server-list-indicators`](plugins/server-list-indicators) | Shows online friend and server counts under Home in the desktop server list |
 | [`show-timeout-duration`](plugins/show-timeout-duration) | Shows remaining timeout duration beside usernames |
 | [`view-icons`](plugins/view-icons) | Lets you copy and save avatars opened in the media viewer (Desktop) |
 
@@ -94,6 +95,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 
 | Plugin | What it does |
 |---|---|
+| [`always-expand-roles`](plugins/always-expand-roles) | Always expands the role list in profile popouts (Desktop) |
 | [`collapse-channels`](plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [`desktop-themes`](plugins/desktop-themes) | Live `.theme.css` themes on Desktop Phoenix |
 | [`hide-composer-buttons`](plugins/hide-composer-buttons) | Hides extra buttons in the message bar (Gift, Voice Message, etc.) |
@@ -247,6 +249,11 @@ Most people only need the site above. To build Sunbird itself, start with the la
 
 <details>
 <summary>Build commands</summary>
+
+On Linux and Apple silicon macOS, `nix build` builds the patcher CLI by default.
+Use `nix run .#patcher` or `nix run .#sigscan` to run either CLI.
+`nix build .#patcher-web` puts the browser patcher in `result/pkg/`.
+`nix build .#plugins` puts the public plugin bundles and their index in `result/plugins/`.
 
 - **Android (Linux with Nix):**
 

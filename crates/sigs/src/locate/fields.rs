@@ -6,13 +6,7 @@ use std::collections::{
    HashSet,
 };
 
-use iced_x86::{
-   Decoder,
-   DecoderOptions,
-   Mnemonic,
-   OpKind,
-   Register,
-};
+use iced_x86::Mnemonic;
 use phoenix_hook::arm64::Insn;
 
 use crate::{
@@ -29,13 +23,17 @@ use crate::{
       flow::{
          Val,
          calls,
-         follow,
+         imm_of,
          walk,
       },
    },
    layout,
-   locate::clear_winner,
-   one,
+   locate::{
+      clear_winner,
+      selectable::holders,
+      x86_memory,
+   },
+   only,
 };
 
 const RICH_TEXT_STATE: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
@@ -66,13 +64,24 @@ pub struct FieldLayout {
    pub text_area_entity:  usize,
    /// `TextArea`'s `min_rows: Option<u8>`, `max_rows` 2 bytes on.
    pub text_area_rows:    Option<usize>,
-   /// The two placeholder `Option<SharedString>`s in `FieldState`.
-   pub placeholders:      [usize; 2],
+   pub placeholders:      Placeholders,
    pub pending_value:     usize,
    /// `App`'s `EntityMap`.
    pub app_entities:      usize,
    /// The `Weak` inside a `WeakEntity`, what `weak_drop` takes a pointer to.
    pub weak_ptr:          usize,
+}
+
+/// Where a field's placeholder `Option<SharedString>` lives.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum Placeholders {
+   /// The two slots in `FieldState`.
+   Field([usize; 2]),
+   /// The slots in the hosted `TextInput` and `TextArea`, from build 2383.
+   Elements {
+      text_input: usize,
+      text_area:  usize,
+   },
 }
 
 #[derive(Clone, Copy)]
@@ -115,30 +124,28 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
    let (app_entities, entity_map_get) =
       entity_map_call(ix, text_get).ok_or("App entity map offset not found in text_get")?;
    let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
-   let placeholders = slots
-      .into_iter()
-      .filter(|&slot| slot != set_value.pending_value)
-      .collect::<Vec<_>>();
-   let [first, second] = placeholders[..] else {
-      return Err("FieldState::new slots do not hold pending_value and two others".to_owned());
-   };
 
    let (text_input_into_any, text_input_size) =
       into_any(ix, b"mana_html::hosted::text_input::TextInput")?;
    let (text_area_into_any, text_area_size) =
       into_any(ix, b"mana_html::hosted::text_area::TextArea")?;
+   let placeholders = placeholders(
+      ix,
+      slots,
+      set_value.pending_value,
+      text_input_size,
+      text_area_size,
+   )?;
    let hosted = hosted_news(ix, single.entity_clone);
    let hosted_new = |size: usize, name: &str| {
-      let mut hits = hosted
+      let hits = hosted
          .iter()
          .filter(|&&(_, entity, extent)| {
             extent <= size && size - extent < 8 && entity + 0x20 <= size
          })
          .map(|&(func, entity, _)| (func, entity))
          .collect::<Vec<_>>();
-      hits.sort_unstable();
-      hits.dedup();
-      one(name, &hits)
+      only(hits, name)
    };
    let (text_input_new, text_input_entity) = hosted_new(text_input_size, "hosted TextInput::new")?;
    let (text_area_new, text_area_entity) = hosted_new(text_area_size, "hosted TextArea::new")?;
@@ -156,11 +163,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
                base,
                offset,
                size: 1,
-            } if base != ix.isa.sp()
-               && (value == Value::Imm(0) || ix.isa.zero().map(Value::Reg) == Some(value)) =>
-            {
-               usize::try_from(offset).ok()
-            },
+            } if base != ix.isa.sp() && ix.isa.is_zero(value) => usize::try_from(offset).ok(),
             _ => None,
          }
       })
@@ -191,7 +194,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
          text_area_size,
          text_area_entity,
          text_area_rows: (rows.len() == 1).then(|| rows[0]),
-         placeholders: [first, second],
+         placeholders,
          pending_value: set_value.pending_value,
          app_entities,
          weak_ptr: single.weak_ptr,
@@ -271,7 +274,7 @@ fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
          by_inner.entry(inner).or_default()[usize::from(multiline)].get_or_insert(func.start);
       }
    }
-   let mut pairs = by_inner
+   let pairs = by_inner
       .into_iter()
       .filter_map(|(inner, pair)| {
          let [Some(single), Some(multi)] = pair else {
@@ -280,8 +283,7 @@ fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
          Some((single, multi, inner, slots(inner)?))
       })
       .collect::<Vec<_>>();
-   pairs.sort_unstable();
-   one("FieldState::new thunks", &pairs)
+   only(pairs, "FieldState::new thunks")
 }
 
 /// `(base, offset)` of each `0xFF` byte store, an `Option<SharedString>`'s
@@ -299,10 +301,7 @@ fn none_stores(ix: &Index<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
          offset,
          size: 1,
       } = step.op
-         && match value {
-            Value::Imm(imm) => imm == 0xFF,
-            Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(0xFF),
-         }
+         && imm_of(value, regs) == Some(0xFF)
       {
          let at = match fields[usize::from(base)] {
             Some((field_base, field)) => Some((field_base, field + offset)),
@@ -672,7 +671,7 @@ fn pick_set_value(
 /// `memcpy` call, through the GOT on Linux), and that size.
 fn into_any(ix: &Index<'_>, type_name: &[u8]) -> Found<(usize, usize)> {
    let len = ix.isa.arg(2).ok_or("no third argument register")?;
-   let mut found = ix
+   let found = ix
       .text(type_name)
       .into_iter()
       .flat_map(|hit| ix.loaders(hit..hit + 1))
@@ -696,10 +695,8 @@ fn into_any(ix: &Index<'_>, type_name: &[u8]) -> Found<(usize, usize)> {
          (sizes.len() == 1).then(|| (func.start, sizes[0]))
       })
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
    let label = std::str::from_utf8(type_name).unwrap_or("into_any");
-   let (func, size) = one(label, &found)?;
+   let (func, size) = only(found, label)?;
    if size > layout::SCRATCH_CAP {
       return Err(format!(
          "{label} is {size:#x} bytes, the runtime reserves {:#x}",
@@ -707,6 +704,134 @@ fn into_any(ix: &Index<'_>, type_name: &[u8]) -> Found<(usize, usize)> {
       ));
    }
    Ok((func, size))
+}
+
+/// `FieldState`'s two placeholder slots besides `pending_value` among the
+/// `slots` `FieldState::new` clears, or else the hosted elements' own.
+///
+/// Build 2383 moved them onto the elements, so `FieldState::new` clears
+/// `pending_value` alone and `slots` are a callee's.
+fn placeholders(
+   ix: &Index<'_>,
+   slots: [usize; 3],
+   pending_value: usize,
+   text_input_size: usize,
+   text_area_size: usize,
+) -> Found<Placeholders> {
+   if let [first, second] = slots
+      .into_iter()
+      .filter(|&slot| slot != pending_value)
+      .collect::<Vec<_>>()[..]
+      && slots.contains(&pending_value)
+   {
+      return Ok(Placeholders::Field([first, second]));
+   }
+   let elements = [
+      placeholder_slot(ix, text_input_size),
+      placeholder_slot(ix, text_area_size),
+   ];
+   let [Some(text_input), Some(text_area)] = elements else {
+      return Err(format!(
+         "no placeholder slots: FieldState::new clears {slots:x?} besides pending_value \
+          {pending_value:#x}, TextInput and TextArea {elements:x?}"
+      ));
+   };
+   Ok(Placeholders::Elements {
+      text_input,
+      text_area,
+   })
+}
+
+/// The `Option<SharedString>` a hosted element of `size` bytes shows while
+/// empty.
+///
+/// It is the slot of the builder Discord most often hands a translated
+/// `*_PLACEHOLDER` key. A builder is a small function that drops the old value
+/// at `self + slot` and copies the `size`-byte element out (label, description
+/// and error builders look the same and take other keys). Its size runs to its
+/// first return or tail call, past which macOS keeps its landing pads.
+fn placeholder_slot(ix: &Index<'_>, size: usize) -> Option<usize> {
+   const KEY: &[u8] = b"_PLACEHOLDER";
+   // The translate call, then the builder taking its result.
+   const CALLS: usize = 3;
+   const BUILDER: usize = 0x100;
+   const SHARED_STRING: usize = 0x18;
+   let sp = ix.isa.sp();
+   let mut builders = HashMap::<usize, Option<usize>>::new();
+   let mut builder_slot = |func: usize| -> Option<usize> {
+      *builders.entry(func).or_insert_with(|| {
+         let func = ix.func(func).ok()?;
+         let leaves = |step: &Step| {
+            step.op == Op::Ret
+               || matches!(step.op, Op::Jump(target) if !(func.start..func.end).contains(&target))
+         };
+         let end = func
+            .steps()
+            .iter()
+            .find(|step| leaves(step))
+            .map_or(func.end, |step| step.at);
+         if end - func.start > BUILDER {
+            return None;
+         }
+         let mut steps = func.flat_steps();
+         if let Some(end) = steps.iter().position(leaves) {
+            steps.truncate(end);
+         }
+         let copies = steps
+            .iter()
+            .any(|step| matches!(step.op, Op::Imm { value, .. } if value == size as u64));
+         let slots = steps
+            .iter()
+            .filter_map(|step| {
+               match step.op {
+                  Op::Offset { base, offset, .. } if base != sp => {
+                     usize::try_from(offset)
+                        .ok()
+                        .filter(|&slot| slot > 0 && slot + SHARED_STRING <= size)
+                  },
+                  _ => None,
+               }
+            })
+            .collect::<Vec<_>>();
+         only(slots, "placeholder builder slot")
+            .ok()
+            .filter(|_| copies)
+      })
+   };
+   let mut votes = HashMap::<usize, usize>::new();
+   let mut seen = HashSet::new();
+   for hit in ix.text(KEY) {
+      // The key is the closest loaded literal, as in `Index::literal`.
+      let loads = ix.loads_of(hit.saturating_sub(0x100)..hit + 1);
+      let Some(key) = loads.iter().map(|&(_, target)| target).max() else {
+         continue;
+      };
+      for &(site, _) in loads.iter().filter(|&&(_, target)| target == key) {
+         let Some(func) = ix.function(site) else {
+            continue;
+         };
+         let steps = func.flat_steps();
+         let Some(at) = steps.iter().position(|step| step.at == site) else {
+            continue;
+         };
+         let found = steps[at..]
+            .iter()
+            .filter_map(|step| callee(step).map(|target| (step.at, target)))
+            .take(CALLS)
+            .find_map(|(call, target)| Some((call, builder_slot(target)?)));
+         if let Some((call, slot)) = found
+            && seen.insert(call)
+         {
+            *votes.entry(slot).or_default() += 1;
+         }
+      }
+   }
+   clear_winner(
+      "placeholder slot",
+      votes.into_iter().map(|(slot, count)| (count, slot)),
+      2,
+   )
+   .ok()
 }
 
 /// `(func, entity, extent)` for each small function that opens by cloning an
@@ -748,14 +873,7 @@ fn hosted_news(ix: &Index<'_>, entity_clone: usize) -> Vec<(usize, usize, usize)
          let mut steps = func.steps();
          truncate_at_ret(&mut steps);
          let at = steps.iter().position(|step| step.at == site)?;
-         let mut held = Vec::with_capacity(steps.len());
-         follow(ix.isa, &steps, slot, |_, holds| {
-            held.push(
-               (0..32)
-                  .filter(|&reg| holds(reg))
-                  .fold(0_u32, |bits, reg| bits | 1 << reg),
-            );
-         });
+         let held = holders(ix.isa, &steps, slot);
          let into = steps[at.saturating_sub(SETUP)..at]
             .iter()
             .rev()
@@ -782,42 +900,72 @@ fn hosted_news(ix: &Index<'_>, entity_clone: usize) -> Vec<(usize, usize, usize)
             },
             _ => return None,
          };
-         let extent = steps
-            .iter()
-            .zip(&held)
-            .filter_map(|(step, &held)| {
-               let (base, offset, size) = match step.op {
-                  Op::Store {
-                     base, offset, size, ..
-                  } => (base, offset, usize::from(size)),
-                  Op::StorePair {
-                     base, offset, size, ..
-                  } => (base, offset, 2 * usize::from(size)),
-                  _ => vector_store(step)?,
-               };
-               let end = usize::try_from(offset).ok()? + size;
-               (held & 1 << base != 0).then_some(end)
-            })
-            .max()?;
+         let extent = slot_extent(&steps, &held, vector_store)?;
          Some((func.start, entity, extent))
       })
       .collect()
 }
 
-/// `(base, offset, size)` of an x86 instruction's memory destination.
-fn x86_memory(ix: &Index<'_>, step: &Step) -> Option<(Reg, isize, usize)> {
-   let code = ix.image.read(step.at, usize::from(step.len))?;
-   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
-   let base = insn.memory_base().full_register();
-   if insn.op0_kind() != OpKind::Memory || insn.memory_index() != Register::None || !base.is_gpr64()
-   {
-      return None;
+/// How far the stores through the slot reach: through registers in `holders`
+/// and pointers into the slot (`slot + offset`), which arm64 makes for stores
+/// past its immediate reach.
+fn slot_extent(
+   steps: &[Step],
+   holders: &[u32],
+   vector_store: impl Fn(&Step) -> Option<(Reg, isize, usize)>,
+) -> Option<usize> {
+   // `str s`/`str d`, which arm64 also fills fields with.
+   let scalar_store = |step: &Step| -> Option<(Reg, isize, usize)> {
+      let Native::Arm64(Insn::Other(word)) = step.native else {
+         return None;
+      };
+      let size: usize = match word & 0xFFC0_0000 {
+         0xBD00_0000 => 4,
+         0xFD00_0000 => 8,
+         _ => return None,
+      };
+      let base = Reg::try_from((word >> 5) & 31).ok()?;
+      let offset = usize::try_from((word >> 10) & 0xFFF).ok()? * size;
+      Some((base, isize::try_from(offset).ok()?, size))
+   };
+   let mut inner = [None::<isize>; 32];
+   let mut extent = None;
+   for (step, &held) in steps.iter().zip(holders) {
+      let store = match step.op {
+         Op::Store {
+            base, offset, size, ..
+         } => Some((base, offset, usize::from(size))),
+         Op::StorePair {
+            base, offset, size, ..
+         } => Some((base, offset, 2 * usize::from(size))),
+         _ => vector_store(step).or_else(|| scalar_store(step)),
+      };
+      if let Some((base, offset, size)) = store {
+         let from = if held & 1 << base != 0 {
+            Some(0)
+         } else {
+            inner.get(usize::from(base)).copied().flatten()
+         };
+         if let Some(end) = from
+            .and_then(|from| usize::try_from(from + offset).ok())
+            .map(|start| start + size)
+         {
+            extent = extent.max(Some(end));
+         }
+      }
+      for (reg, slot) in inner.iter_mut().enumerate() {
+         if step.writes & 1 << reg != 0 {
+            *slot = None;
+         }
+      }
+      if let Op::Offset { reg, base, offset } = step.op
+         && held & 1 << base != 0
+         && let Some(slot) = inner.get_mut(usize::from(reg))
+      {
+         *slot = Some(offset);
+      }
    }
-   Some((
-      Reg::try_from(base.number()).ok()?,
-      isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
-      insn.memory_size().size(),
-   ))
+   extent
 }
 
 const fn callee(step: &Step) -> Option<usize> {

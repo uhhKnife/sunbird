@@ -1,7 +1,9 @@
 [workspace]
 members  = [
+  "always-expand-roles",
   "anonymise-file-names",
   "blur-nsfw",
+  "call-timer",
   "clear-urls",
   "collapse-channels",
   "dearrow",
@@ -9,6 +11,7 @@ members  = [
   "disable-call-idle",
   "example",
   "fakenitro",
+  "favorite-anything",
   "fix-embeds",
   "font-changer",
   "global-badges",
@@ -32,6 +35,7 @@ members  = [
   "reverse-image-search",
   "reviewdb",
   "send-and-forget",
+  "server-list-indicators",
   "show-timeout-duration",
   "silent-message-toggle",
   "silent-typing",
@@ -42,6 +46,7 @@ members  = [
   "translate",
   "typing-indicator",
   "unsuppress-embeds",
+  "valid-user",
   "view-icons",
   "view-raw",
   "voice-download",

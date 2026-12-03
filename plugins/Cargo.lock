@@ -9,6 +9,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 
 [[package]]
+name = "always-expand-roles"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "anonymise-file-names"
 version = "1.1.0"
 dependencies = [
@@ -29,6 +36,13 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "blur-nsfw"
+version = "0.3.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "call-timer"
 version = "0.3.0"
 dependencies = [
  "sunbird-sdk",
@@ -85,6 +99,13 @@ dependencies = [
 [[package]]
 name = "fakenitro"
 version = "0.7.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "favorite-anything"
+version = "0.4.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -417,6 +438,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "server-list-indicators"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "show-timeout-duration"
 version = "0.2.0"
 dependencies = [
@@ -453,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.5.0"
+version = "0.6.6"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -462,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.5.0"
+version = "0.6.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -539,6 +567,13 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unsuppress-embeds"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "valid-user"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",

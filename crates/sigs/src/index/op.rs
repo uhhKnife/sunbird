@@ -82,6 +82,15 @@ impl Isa {
       if matches!(self, Self::Aarch64) { Some(31) } else { None }
    }
 
+   /// Whether a store of `value` stores zero.
+   #[must_use]
+   pub fn is_zero(self, value: Value) -> bool {
+      match value {
+         Value::Imm(imm) => imm == 0,
+         Value::Reg(reg) => self.zero() == Some(reg),
+      }
+   }
+
    /// The stack pointer.
    #[must_use]
    pub const fn sp(self) -> Reg {
@@ -153,6 +162,16 @@ pub enum Op {
    Load {
       reg:    Reg,
       base:   Reg,
+      offset: isize,
+      size:   u8,
+   },
+   /// `reg = [base + index * scale + offset]`, `size` bytes, where the field
+   /// offset or array index sits in a register.
+   LoadIndexed {
+      reg:    Reg,
+      base:   Reg,
+      index:  Reg,
+      scale:  u8,
       offset: isize,
       size:   u8,
    },
@@ -370,6 +389,9 @@ fn x86(
    // The immediate the previous instruction pushed: `push 1; pop rsi` is how
    // ELF builds load small constants.
    let mut pushed = None;
+   // The frame size a Win64 prologue over a page loads for `__chkstk`, `mov
+   // eax, size; call __chkstk; sub rsp, rax`.
+   let mut probe = None;
    while steps.len() < limit && decoder.can_decode() {
       decoder.decode_out(&mut instruction);
       if instruction.is_invalid() {
@@ -449,12 +471,26 @@ fn x86(
                         }
                      },
                      (Some(reg), None, Some(base)) => {
-                        Op::Load {
-                           reg,
-                           base,
-                           offset,
-                           size: size(mem_size),
-                        }
+                        gpr(instruction.memory_index()).map_or_else(
+                           || {
+                              Op::Load {
+                                 reg,
+                                 base,
+                                 offset,
+                                 size: size(mem_size),
+                              }
+                           },
+                           |index| {
+                              Op::LoadIndexed {
+                                 reg,
+                                 base,
+                                 index,
+                                 scale: instruction.memory_index_scale() as u8,
+                                 offset,
+                                 size: size(mem_size),
+                              }
+                           },
+                        )
                      },
                      _ => Op::Other,
                   }
@@ -611,8 +647,24 @@ fn x86(
             Some((SP, -(instruction.immediate(1).cast_signed() as isize)))
          },
          Mnemonic::Add if moves_sp => Some((SP, instruction.immediate(1).cast_signed() as isize)),
+         Mnemonic::Sub
+            if instruction.op0_register() == Register::RSP
+               && instruction.op1_register() == Register::RAX =>
+         {
+            probe.map(|size: isize| (SP, -size))
+         },
          _ => None,
       };
+      if instruction.op0_kind() == OpKind::Register
+         && matches!(instruction.op0_register(), Register::EAX | Register::RAX)
+      {
+         probe = match op {
+            Op::Imm { value, .. } if instruction.mnemonic() == Mnemonic::Mov => {
+               Some(value.cast_signed() as isize)
+            },
+            _ => None,
+         };
+      }
       pushed = (instruction.mnemonic() == Mnemonic::Push
          && matches!(
             instruction.op0_kind(),
@@ -783,6 +835,11 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
             writeback = moved;
             op
          },
+         Insn::LoadReg { .. } => {
+            words
+               .get(index)
+               .map_or(Op::Other, |&word| arm64_other(u32::from_le_bytes(word)).0)
+         },
          _ => Op::Other,
       };
       let writes = words
@@ -858,8 +915,8 @@ const fn arm64_writes(word: u32) -> u32 {
 
 /// The forms [`arm64::decode`] leaves as [`Insn::Other`] that track stack and
 /// field values: general register pairs, unscaled and indexed single loads and
-/// stores, and `sub` of an immediate. Each comes with the base register an
-/// indexed form moves.
+/// stores, register-offset loads, and `sub` of an immediate. Each comes with
+/// the base register an indexed form moves.
 #[allow(
    clippy::cast_possible_truncation,
    clippy::cast_possible_wrap,
@@ -929,6 +986,20 @@ fn arm64_other(word: u32) -> (Op, Option<(Reg, isize)>) {
          }
       };
       return (op, (mode != 0).then_some((rn, imm)));
+   }
+   // `ldr rt, [rn, rm{, extend {#amount}}]`: size 111 0 00 opc 1 Rm option S
+   // 10 Rn Rt, S scaling the index by the access size.
+   if word & 0x3F20_0C00 == 0x3820_0800 && opc != 0 && !prefetch {
+      let size = 1u8 << scale;
+      let op = Op::LoadIndexed {
+         reg: rt,
+         base: rn,
+         index: ((word >> 16) & 0x1F) as Reg,
+         scale: if word & 0x1000 != 0 { size } else { 1 },
+         offset: 0,
+         size,
+      };
+      return (op, None);
    }
    // `sub rd, rn, #imm{, lsl #12}`.
    if word & 0x7F80_0000 == 0x5100_0000 {

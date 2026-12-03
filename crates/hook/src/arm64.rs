@@ -48,6 +48,14 @@ pub enum Insn {
       offset: usize,
       size:   usize,
    },
+   /// `ldr`/`ldrb`/`ldrh` of `size` bytes at `[rn, rm]`, with any extend or
+   /// shift of `rm`.
+   LoadReg {
+      rt:   Reg,
+      rn:   Reg,
+      rm:   Reg,
+      size: usize,
+   },
    /// `str`/`strb`/`strh` with an unsigned scaled offset.
    Store {
       rt:     Reg,
@@ -74,6 +82,13 @@ pub enum Insn {
       imm:  u64,
       wide: bool,
    },
+   /// `bic rd, rn, rm` with no shift, `rn & !rm`.
+   Bic {
+      rd:   Reg,
+      rn:   Reg,
+      rm:   Reg,
+      wide: bool,
+   },
    /// `mov rd, rm` (`orr rd, xzr, rm`).
    MovReg {
       rd:   Reg,
@@ -85,6 +100,14 @@ pub enum Insn {
    Cset {
       rd:   Reg,
       cond: u8,
+   },
+   /// `csinc rd, rn, rm, cond`: `rd = cond ? rn : rm + 1`.
+   Csinc {
+      rd:   Reg,
+      rn:   Reg,
+      rm:   Reg,
+      cond: u8,
+      wide: bool,
    },
    Bl {
       target: usize,
@@ -277,6 +300,24 @@ pub fn decode(word: u32, pc: usize) -> Insn {
             wide,
          }
       },
+      // ldr (register offset), integer registers.
+      _ if word & 0x3FE0_0C00 == 0x3860_0800 => {
+         Insn::LoadReg {
+            rt: rd,
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
+            size: 1 << (word >> 30),
+         }
+      },
+      // bic rd, rn, rm (no shift).
+      _ if word & 0x7FE0_FC00 == 0x0A20_0000 => {
+         Insn::Bic {
+            rd,
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
+            wide,
+         }
+      },
       // orr rd, zr, rm (no shift).
       _ if word & 0x7FE0_FFE0 == 0x2A00_03E0 => {
          Insn::MovReg {
@@ -290,6 +331,15 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          Insn::Cset {
             rd,
             cond: (((word >> 12) & 0xF) ^ 1) as u8,
+         }
+      },
+      _ if word & 0x7FE0_0C00 == 0x1A80_0400 => {
+         Insn::Csinc {
+            rd,
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
+            cond: ((word >> 12) & 0xF) as u8,
+            wide,
          }
       },
       _ if word & 0xFC00_0000 == 0x9400_0000 => {
@@ -434,6 +484,10 @@ fn format_insn(word: u32, pc: usize) -> String {
          let (suffix, wide) = width(size);
          format!("str{suffix} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
       },
+      Insn::LoadReg { rt, rn, rm, size } => {
+         let (suffix, wide) = width(size);
+         format!("ldr{suffix} {}, [{}, {}]", x(rt, wide), sp(rn), x(rm, true))
+      },
       Insn::LdAdd { rs, rt, rn, size } => {
          let (suffix, wide) = width(size);
          format!("ldadd{suffix} {}, {}, [{}]", x(rs, wide), x(rt, wide), sp(rn))
@@ -446,8 +500,26 @@ fn format_insn(word: u32, pc: usize) -> String {
          wide,
       } => format!("movk {}, #{imm:#x}, lsl #{shift}", x(rd, wide)),
       Insn::MovN { rd, imm, wide } => format!("movn {}, #{imm:#x}", x(rd, wide)),
+      Insn::Bic { rd, rn, rm, wide } => {
+         format!("bic {}, {}, {}", x(rd, wide), x(rn, wide), x(rm, wide))
+      },
       Insn::MovReg { rd, rm, wide } => format!("mov {}, {}", x(rd, wide), x(rm, wide)),
       Insn::Cset { rd, cond } => format!("cset {}, {}", x(rd, false), cond_name(cond)),
+      Insn::Csinc {
+         rd,
+         rn,
+         rm,
+         cond,
+         wide,
+      } => {
+         format!(
+            "csinc {}, {}, {}, {}",
+            x(rd, wide),
+            x(rn, wide),
+            x(rm, wide),
+            cond_name(cond)
+         )
+      },
       Insn::Bl { target } => format!("bl {target:#x}"),
       Insn::B { target } => format!("b {target:#x}"),
       Insn::BCond { cond, target } => format!("b.{} {target:#x}", cond_name(cond)),
